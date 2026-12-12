@@ -1,0 +1,24 @@
+name: DeepFilterBridge
+packages:
+  DeepFilterNetMLX:
+    url: https://github.com/kylehowells/DeepFilterNet-mlx.git
+    revision: c6c4b9dc98c62bfa90ed66c5fd4f5d54e88c7b4f
+  mlx-swift:
+    url: https://github.com/ml-explore/mlx-swift.git
+    exactVersion: 0.32.3
+targets:
+  DeepFilterBridge:
+    type: framework
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.lcmusicfilter.deepfilterbridge
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGNING_ALLOWED: NO
+    dependencies:
+      - package: DeepFilterNetMLX
+        product: DeepFilterNetMLX
+      - package: mlx-swift
+        product: MLX
