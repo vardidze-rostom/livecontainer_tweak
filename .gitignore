@@ -3,6 +3,12 @@
 /vendor/DeepFilterNet/
 .DS_Store
 *.ipa
+*.zip
+*.pfx
+*.ips
+*.crash
+*.xcuserdatad/
+.envrc
 *.app/
 *.dylib
 *.framework/

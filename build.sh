@@ -29,8 +29,14 @@ cp "$bridge/DeepFilterBridge" "$bridge/Info.plist" "$resources/"
 cp "$metal" "$resources/mlx.metallib"
 mkdir -p "$resources/DeepFilterNet"
 cp "$vendor/DeepFilterNet/config.json" "$vendor/DeepFilterNet/model.safetensors" "$resources/DeepFilterNet/"
-cp -R ThirdParty "$resources/Licenses"
-cp LICENSE "$resources/Licenses/LCMusicFilter-MIT.txt"
+licenses="$resources/Licenses"
+mkdir -p "$licenses/DeepFilterNet-mlx"
+cp LICENSE "$licenses/LCMusicFilter-MIT.txt"
+cp ThirdParty/DeepFilterNet-mlx/{LICENSE-APACHE,LICENSE-MIT,NOTICE} "$licenses/DeepFilterNet-mlx/"
+cp ThirdParty/{MODEL.md,DeepFilterNet-MIT.txt,EventSource-LICENSE.md.txt,MLX-Swift-MIT.txt} \
+    ThirdParty/{PocketFFT-LICENSE,fmt-LICENSE,json-LICENSE.MIT,metal-cpp-LICENSE,mlx-LICENSE,mlx-c-LICENSE}.txt \
+    ThirdParty/swift-{asn1,crypto}-{LICENSE,NOTICE}.txt \
+    ThirdParty/swift-{huggingface,numerics}-LICENSE.txt "$licenses/"
 
 python3 - <<'PYTHON' > "$stage/BraveScript.h"
 import json
