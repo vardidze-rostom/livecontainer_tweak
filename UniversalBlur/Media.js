@@ -1,0 +1,146 @@
+// Runs in WKContentWorld.defaultClientWorld. The page never receives frame data.
+(() => {
+  if (globalThis.ubMedia) return;
+  const photos = new Map();
+  // Store normalized geometry only. Keep nearby masks attached while scrolling.
+  const cache = new Map();
+  let next = 1, movie;
+  function keyFor(node, r) {
+    return [node.currentSrc || node.src, Math.round(100*r.width/r.height), getComputedStyle(node).objectFit].join('|');
+  }
+  function remember(entry) {
+    if (!entry.boxes.length || entry.key.length>2048) return;
+    cache.delete(entry.key);
+    cache.set(entry.key, {boxes:entry.boxes, radius:entry.radius, full:entry.full});
+    if (cache.size>96) cache.delete(cache.keys().next().value);
+  }
+  function merge(old, fresh) {
+    const result = old.slice();
+    for (const box of fresh) {
+      const [x,y,w,h]=box;
+      const i=result.findIndex(([a,b,c,d]) => {
+        const area=Math.max(0,Math.min(x+w,a+c)-Math.max(x,a))*Math.max(0,Math.min(y+h,b+d)-Math.max(y,b));
+        return area > .55*Math.min(w*h,c*d);
+      });
+      if (i<0) result.push(box);
+      else if (w*h>result[i][2]*result[i][3]) result[i]=box;
+    }
+    return result;
+  }
+  function clear(entry) {
+    entry?.mask?.remove();
+  }
+  function paint(entry, boxes, radius) {
+    const node = entry.node;
+    if (!node.isConnected || !boxes.length) { clear(entry); return; }
+    const mask = entry.mask ??= document.createElement('div');
+    mask.style.position = 'absolute'; mask.style.pointerEvents = 'none';
+    if (node.nextSibling !== mask) node.after(mask);
+    const rect = node.getBoundingClientRect();
+    const parent = mask.offsetParent || document.documentElement;
+    const origin = parent.getBoundingClientRect();
+    const style = getComputedStyle(node);
+    const w = node.videoWidth || rect.width, h = node.videoHeight || rect.height;
+    const scale = (style.objectFit === 'cover' ? Math.max : Math.min)(rect.width/w, rect.height/h);
+    const width = style.objectFit === 'fill' ? rect.width : w*scale;
+    const height = style.objectFit === 'fill' ? rect.height : h*scale;
+    mask.style.cssText = 'position:absolute;pointer-events:none;overflow:hidden;background:none;margin:0;padding:0;' +
+      'left:' + (rect.left-origin.left+parent.scrollLeft-parent.clientLeft) + 'px;top:' +
+      (rect.top-origin.top+parent.scrollTop-parent.clientTop) + 'px;width:' + rect.width +
+      'px;height:' + rect.height + 'px;border-radius:' + style.borderRadius + ';z-index:' + style.zIndex;
+    while (mask.childElementCount > boxes.length) mask.lastChild.remove();
+    boxes.forEach(([x,y,a,b], i) => {
+      const tile = mask.children[i] || mask.appendChild(document.createElement('div'));
+      const blur = 'blur(' + radius + 'px)';
+      tile.style.cssText = 'position:absolute;pointer-events:none;border-radius:8px;left:' +
+        ((rect.width-width)/2+x*width) + 'px;top:' + ((rect.height-height)/2+y*height) +
+        'px;width:' + a*width + 'px;height:' + b*height +
+        'px;backdrop-filter:' + blur + ';-webkit-backdrop-filter:' + blur;
+    });
+  }
+  globalThis.ubMedia = {
+    video(id, boxes, radius) {
+      const node = globalThis.ubVideo;
+      if (id !== globalThis.ubID || !node) return;
+      if (movie?.node !== node) { clear(movie); movie = {node}; }
+      paint(movie, boxes, radius);
+    },
+    clearVideo() { clear(movie); movie = null; },
+    reset() {
+      this.clearVideo();
+      photos.forEach(clear); photos.clear(); cache.clear();
+      globalThis.ubVideo = null;
+      globalThis.ubCanvas = null;
+    },
+    scan() {
+      const now=performance.now();
+      const player=globalThis.ubVideo?.isConnected ? globalThis.ubVideo.getBoundingClientRect() : null;
+      let pick=null, priority=0;
+      for (const [node,entry] of photos) {
+        const r=node.getBoundingClientRect();
+        if (!node.isConnected || keyFor(node,r)!==entry.key ||
+            r.bottom < -innerHeight || r.top > 2*innerHeight) {
+          clear(entry); photos.delete(node);
+        }
+      }
+      for (const node of document.images) {
+        if (!node.complete || node.naturalWidth<32 || node.naturalHeight<32) continue;
+        const r=node.getBoundingClientRect();
+        if (r.width<28 || r.height<28 || r.right<12 || r.left>innerWidth-12 ||
+            r.bottom<0 || r.top>innerHeight || getComputedStyle(node).visibility==='hidden') continue;
+        let entry=photos.get(node);
+        if (!entry) {
+          const key=keyFor(node,r);
+          entry={node,key,id:next++,boxes:[],attempts:0,...cache.get(key)};
+          photos.set(node,entry);
+        }
+        if (entry.boxes.length && (entry.mask?.previousSibling!==node ||
+            entry.width!==r.width || entry.height!==r.height)) {
+          paint(entry,entry.boxes,entry.radius);
+          entry.width=r.width; entry.height=r.height;
+        }
+        if (entry.full || now<entry.retry) continue;
+        // Don't classify a sticky player as part of the thumbnail underneath.
+        let top=Math.max(0,r.top),bottom=Math.min(innerHeight,r.bottom);
+        if (player && player.right>r.left && player.left<r.right &&
+            player.bottom>top && player.top<bottom) {
+          if (player.top-top>bottom-player.bottom) bottom=player.top;
+          else top=player.bottom;
+        }
+        const fraction=(bottom-top)/r.height;
+        if (fraction<.32 || bottom-top<20) continue;
+        if (entry.fraction && fraction<entry.fraction+.10 && fraction<.97) continue;
+        const score=Math.min(innerWidth,r.width)*(bottom-top)*fraction/(1+entry.attempts);
+        if (score>priority) {
+          priority=score;
+          pick=[entry.id,r.x,r.y,r.width,r.height,innerWidth,top-r.top,bottom-top];
+          entry.sample=fraction;
+        }
+      }
+      if (pick) {
+        for (const entry of photos.values()) if (entry.id===pick[0]) entry.retry=now+350;
+      }
+      return pick;
+    },
+    photo(id, boxes, radius, x, y) {
+      for (const entry of photos.values()) {
+        if (entry.id!==id) continue;
+        const r=entry.node.getBoundingClientRect();
+        if (!entry.node.isConnected || keyFor(entry.node,r)!==entry.key ||
+            Math.abs(r.x-x)>3 || Math.abs(r.y-y)>3) return;
+        entry.attempts++;
+        entry.fraction=entry.sample;
+        entry.boxes=merge(entry.boxes,boxes);
+        entry.radius=radius;
+        entry.full=entry.sample>=.97 && (boxes.length>0 || entry.attempts>=3);
+        entry.retry=performance.now()+(entry.full ? 0 : entry.sample<.97 ? 120 : 850*entry.attempts);
+        if (entry.boxes.length) {
+          paint(entry,entry.boxes,radius);
+          entry.width=r.width; entry.height=r.height;
+          remember(entry);
+        }
+        return;
+      }
+    }
+  };
+})();
