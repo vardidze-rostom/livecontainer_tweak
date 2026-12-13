@@ -184,6 +184,7 @@ static void LCStartMusicFilter(void) {
         if (!identifier || [identifier hasPrefix:@"com.kdt.livecontainer"]) return;
         BOOL instagram = [identifier isEqualToString:@"com.burbn.instagram"] &&
             [[guest objectForInfoDictionaryKey:@"CFBundleShortVersionString"] isEqualToString:@"458.0.0"];
+        if (instagram) LCInstallInstagramBetaNoticeFilter();
         if ([identifier isEqualToString:@"com.brave.ios.browser"]) {
             LCInstallBraveAudio();
             LCSetAudioEnabled = LCBraveSetEnabled;
