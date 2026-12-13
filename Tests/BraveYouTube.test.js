@@ -18,7 +18,7 @@ function browser(busy = 0) {
         video, MediaSource, atob, btoa, URL: {createObjectURL() {}}, calls: 0,
         location: {hostname: 'm.youtube.com', pathname: '/shorts/1'},
         performance: {now: () => now}, innerHeight: 100, innerWidth: 100,
-        document: {querySelectorAll: () => [video], addEventListener() {}},
+        document: {querySelectorAll: () => [video], addEventListener(name, fn) { this[name] = fn; }},
         setInterval(fn) { page.tick = fn; }, clearInterval() {},
         webkit: {messageHandlers: {lcYouTubeAudio: {async postMessage(message) {
             if (message.data) return ++page.calls <= busy ? null : message.data;
@@ -91,5 +91,47 @@ test('persistent failure stops after three retries and leaves original audio on'
     page.lcYouTube(true);
     for (const ms of [0, 100, 200, 300, 400, 500]) await page.advance(ms);
     assert.equal(page.calls, 4);
+    assert.equal(page.video.muted, false);
+});
+
+test('hidden page keeps active route without layout and respects pause and disable', async () => {
+    const page = browser();
+    page.next().appendBuffer(Uint8Array.from(bytes));
+    page.lcYouTube(true);
+    await page.advance(50);
+    assert.equal(page.video.muted, true);
+    page.document.hidden = true;
+    page.document.querySelectorAll = () => [];
+    page.document.visibilitychange();
+    await page.advance(1000);
+    assert.equal(page.video.muted, true);
+    page.video.paused = true;
+    await page.advance(50);
+    assert.equal(page.video.muted, false);
+    page.video.paused = false;
+    await page.advance(50);
+    assert.equal(page.video.muted, true);
+    page.lcYouTube(false);
+    assert.equal(page.video.muted, false);
+});
+
+test('only an armed transition may recover a single immediate pause', async () => {
+    const page = browser();
+    page.next().appendBuffer(Uint8Array.from(bytes));
+    page.lcYouTube(true);
+    await page.advance(50);
+    let resumes = 0;
+    page.video.play = async () => { resumes++; page.video.paused = false; };
+    page.lcYouTubeBackground(true);
+    page.document.hidden = true;
+    page.video.paused = true;
+    page.document.pause({target: page.video});
+    assert.equal(resumes, 0);
+    page.lcYouTubeBackground(2);
+    await page.advance(50);
+    assert.equal(resumes, 1);
+    page.video.paused = true;
+    page.document.pause({target: page.video});
+    assert.equal(resumes, 1);
     assert.equal(page.video.muted, false);
 });

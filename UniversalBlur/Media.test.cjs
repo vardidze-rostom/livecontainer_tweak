@@ -42,3 +42,32 @@ api.photo(changed[0],[],12,0,img.y);
 assert.ok(scan());
 api.reset();
 console.log('Scroll, occlusion, retry and image reuse passed');
+
+// A decoded thumbnail can be processed before scrolling, even if it
+// moves between capture and completion. A changed source invalidates it.
+page.createElement = tag => tag==='canvas' ? {
+  getContext:()=>({drawImage(){}}),
+  toDataURL:()=> 'data:image/jpeg;base64,abc'
+} : element();
+img.y=900;
+assert.equal(api.scan(false),null);
+const early=scan();
+assert.equal(early[8],'abc');
+img.y=450;
+api.prefetched(early[0],[[.4,.2,.3,.6]],12);
+assert.ok(img.nextSibling);
+assert.equal(scan(),null);
+api.reset();
+img.y=850;
+const stale=scan();
+img.currentSrc='replacement.jpg';
+api.prefetched(stale[0],[[.4,.2,.3,.6]],12);
+assert.equal(img.nextSibling,null);
+page.createElement = tag => tag==='canvas' ? {
+  getContext:()=>({drawImage(){}}),
+  toDataURL(){throw Error('SecurityError')}
+} : element();
+assert.equal(scan(),null);
+img.y=390;
+assert.equal(scan().length,8);
+console.log('Preload, source replacement and snapshot fallback passed');

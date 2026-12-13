@@ -72,10 +72,10 @@
       globalThis.ubVideo = null;
       globalThis.ubCanvas = null;
     },
-    scan() {
+    scan(prefetch=true) {
       const now=performance.now();
       const player=globalThis.ubVideo?.isConnected ? globalThis.ubVideo.getBoundingClientRect() : null;
-      let pick=null, priority=0;
+      let pick=null, priority=0, nextPhoto;
       for (const [node,entry] of photos) {
         const r=node.getBoundingClientRect();
         if (!node.isConnected || keyFor(node,r)!==entry.key ||
@@ -87,7 +87,7 @@
         if (!node.complete || node.naturalWidth<32 || node.naturalHeight<32) continue;
         const r=node.getBoundingClientRect();
         if (r.width<28 || r.height<28 || r.right<12 || r.left>innerWidth-12 ||
-            r.bottom<0 || r.top>innerHeight || getComputedStyle(node).visibility==='hidden') continue;
+            r.bottom<-.65*innerHeight || r.top>1.65*innerHeight || getComputedStyle(node).visibility==='hidden') continue;
         let entry=photos.get(node);
         if (!entry) {
           const key=keyFor(node,r);
@@ -100,6 +100,11 @@
           entry.width=r.width; entry.height=r.height;
         }
         if (entry.full || now<entry.retry) continue;
+        if (r.bottom<=0 || r.top>=innerHeight) {
+          if (prefetch && !nextPhoto && !entry.tried && r.width>=90 && r.height>=80)
+            nextPhoto={entry,r};
+          continue;
+        }
         // Don't classify a sticky player as part of the thumbnail underneath.
         let top=Math.max(0,r.top),bottom=Math.min(innerHeight,r.bottom);
         if (player && player.right>r.left && player.left<r.right &&
@@ -117,10 +122,38 @@
           entry.sample=fraction;
         }
       }
+      // Only already decoded, canvas-readable pixels. Never fetch the URL.
+      if (!pick && nextPhoto) {
+        const {entry,r}=nextPhoto;
+        entry.tried=true;
+        const node=entry.node, style=getComputedStyle(node);
+        if (!['cover','contain','fill'].includes(style.objectFit) ||
+            (style.objectPosition && style.objectPosition!=='50% 50%')) return null;
+        try {
+          const c=document.createElement('canvas');
+          const scale=Math.min(1,448/Math.max(r.width,r.height));
+          c.width=Math.round(r.width*scale); c.height=Math.round(r.height*scale);
+          const k=(style.objectFit==='cover'?Math.max:Math.min)(c.width/node.naturalWidth,c.height/node.naturalHeight);
+          const w=style.objectFit==='fill'?c.width:k*node.naturalWidth;
+          const h=style.objectFit==='fill'?c.height:k*node.naturalHeight;
+          c.getContext('2d').drawImage(node,(c.width-w)/2,(c.height-h)/2,w,h);
+          const jpeg=c.toDataURL('image/jpeg',.88).split(',')[1];
+          if (jpeg) return [entry.id,r.x,r.y,r.width,r.height,innerWidth,0,r.height,jpeg];
+        } catch { /* Cross-origin images use visible snapshots instead. */ }
+      }
       if (pick) {
         for (const entry of photos.values()) if (entry.id===pick[0]) entry.retry=now+350;
       }
       return pick;
+    },
+    prefetched(id, boxes, radius) {
+      for (const entry of photos.values()) {
+        if (entry.id!==id || !boxes.length) continue;
+        const r=entry.node.getBoundingClientRect();
+        entry.sample=1;
+        this.photo(id,boxes,radius,r.x,r.y);
+        return;
+      }
     },
     photo(id, boxes, radius, x, y) {
       for (const entry of photos.values()) {

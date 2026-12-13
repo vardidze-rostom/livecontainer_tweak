@@ -37,6 +37,9 @@ static atomic_uint generation;
 static atomic_bool busy;
 static _Atomic(double) due;
 static double lastFrame;
+static CADisplayLink *frameLink;
+static CVPixelBufferRef lastBuffer;
+static BOOL retryFrame;
 static __weak AVSampleBufferVideoRenderer *activeRenderer;
 #endif
 static CIContext *ci;
@@ -45,9 +48,11 @@ static os_log_t logHandle;
 
 @interface UBTrack : NSObject
 @property CGRect box, face;
-@property double checked, seen, supported, roll;
+@property double checked, seen, supported, roll, conflictSince;
 @property UBVote vote;
 @property int misses;
+@property(nonatomic,strong) NSData *reference;
+@property CGRect anchor;
 @end
 @implementation UBTrack
 @end
@@ -138,30 +143,41 @@ static double difference(const UBGrid *a, const UBGrid *b, CGRect r) {
 }
 
 // Estimate translation over a short gap on the same downsampled grid.
-static CGPoint motion(const UBGrid *a,const UBGrid *b,CGRect r,double *cost) {
+static CGPoint motionNear(const UBGrid *a,const UBGrid *b,CGRect r,CGPoint expected,double *cost) {
     CGPoint shift=CGPointZero;
     *cost=255;
     int x0=MAX(0,floor(24*r.origin.x)),x1=MIN(24,ceil(24*CGRectGetMaxX(r)));
     int y0=MAX(0,floor(24*(1-CGRectGetMaxY(r)))),y1=MIN(24,ceil(24*(1-r.origin.y)));
-    for (int dy=-2;dy<=2;dy++) for (int dx=-2;dx<=2;dx++) {
+    int ox=lround(expected.x*24), oy=lround(-expected.y*24);
+    for (int dy=oy-2;dy<=oy+2;dy++) for (int dx=ox-2;dx<=ox+2;dx++) {
         if (x0+dx<0 || x1+dx>24 || y0+dy<0 || y1+dy>24) continue;
         int sum=0;
         for (int y=y0;y<y1;y++) for (int x=x0;x<x1;x++) for (int c=0;c<3;c++)
             sum+=abs(a->pixel[y][x][c]-b->pixel[y+dy][x+dx][c]);
-        double err=sum/(3.*MAX(1,(y1-y0)*(x1-x0)))+2*(abs(dx)+abs(dy));
+        double err=sum/(3.*MAX(1,(y1-y0)*(x1-x0)))+2*(abs(dx-ox)+abs(dy-oy));
         if (err<*cost) { *cost=err; shift=CGPointMake(dx/24.,-dy/24.); }
     }
     return shift;
 }
+static CGPoint motion(const UBGrid *a,const UBGrid *b,CGRect r,double *cost) {
+    return motionNear(a,b,r,CGPointZero,cost);
+}
 
 #if TARGET_OS_OSX
 static BOOL simulateMiss;
+static double testTime, testScore=NAN;
 #endif
+// Written and read on the serial analysis queue, never by photo jobs.
+static BOOL needsConfirmation;
 static NSArray *analyze(CIImage *image, Options o, unsigned epoch, BOOL hot, BOOL still) {
+    if (!still) needsConfirmation=NO;
     static NSArray *previous;
     static unsigned oldEpoch;
     static double last;
     double now = CACurrentMediaTime();
+#if TARGET_OS_OSX
+    if (testTime) now=testTime;
+#endif
     NSMutableArray *pool = (!still && epoch == oldEpoch && now-last < .75) ? previous.mutableCopy : [NSMutableArray new];
     static UBGrid prior;
     UBGrid grid = {0};
@@ -173,7 +189,7 @@ static NSArray *analyze(CIImage *image, Options o, unsigned epoch, BOOL hot, BOO
     double sceneChange=difference(&prior,&grid,unit);
     if (!pool.count || sceneChange>42) [pool removeAllObjects];
     if (!still) {
-        if (epoch!=oldEpoch || sceneChange>30) recent=nil;
+        if (epoch!=oldEpoch || sceneChange>30 || now-last>=.75) recent=nil;
         oldEpoch = epoch;
         last = now;
     }
@@ -247,25 +263,55 @@ static NSArray *analyze(CIImage *image, Options o, unsigned epoch, BOOL hot, BOO
             }
         }
         t.seen = now;
+        if (!still) {
+            t.reference=[NSData dataWithBytes:&grid length:sizeof(grid)];
+            t.anchor=anchor;
+        }
         if (o.mode != Everyone) {
             if (best) { t.vote = best.vote; t.checked = best.checked; t.supported=best.supported; }
-            if (change>16 || !t.vote.confirmed || t.vote.doubts || now-t.checked >= (hot ? .85 : .42)) {
+            if (sceneChange>25 || change>16 || !t.vote.confirmed || t.vote.doubts || now-t.checked >= (hot ? .85 : .42)) {
                 t.checked = now;
                 double score = face ? faceScore(image,anchor,t.roll) : classify(image,anchor,NO);
+#if TARGET_OS_OSX
+                if (!still && face && isfinite(testScore)) score=testScore;
+#endif
                 UBVote vote = t.vote;
                 if (nearby && (score-.5)*nearby.vote.confirmed>.35) {
                     vote=nearby.vote;
                     [pool removeObject:nearby];
                 }
-                if (change>16 && (score-.5)*vote.confirmed < -.35) vote=(UBVote){0};
+                // A few contradictory samples at display rate can span just
+                // milliseconds. Debounce only while the same patch is present.
+                if (best && vote.confirmed && sceneChange<14 && change<16 &&
+                    (score-.5)*vote.confirmed <= -(face ? .30 : .43)) {
+                    t.conflictSince=best.conflictSince ?: now;
+                    if (now-t.conflictSince<.20) score=.5;
+                }
+                if ((change>16 || sceneChange>25) && (score-.5)*vote.confirmed < -.35) vote=(UBVote){0};
                 if (change>48 && fabs(score-.5)<.2) vote=(UBVote){0};
                 UBVote result = UBObserve(vote,score,face);
+                // A decisive face can start a mask immediately. For weaker
+                // votes corroborate with a second crop before waiting for video.
+                if (!still && face && !vote.confirmed && !vote.candidate &&
+                    result.candidate && !nearby &&
+                    MIN(anchor.size.width*image.extent.size.width,anchor.size.height*image.extent.size.height)>=24) {
+                    if (fabs(score-.5)>=.46) {
+                        result.confirmed=result.candidate;
+                    } else {
+                        CGRect inner=CGRectInset(anchor,.055*anchor.size.width,.055*anchor.size.height);
+                        double check=faceScore(image,inner,t.roll);
+                        if ((check-.5)*result.candidate>=.35)
+                            result.confirmed=result.candidate;
+                    }
+                }
+                if (!still && !result.confirmed && result.candidate) needsConfirmation=YES;
                 // Ambiguous angles can generate several weak predictions in
                 // quick succession. Bound the grace period by wall time.
                 if (result.confirmed && (score-.5)*result.confirmed>.26)
                     t.supported=now;
-                if (face && best && !result.confirmed && vote.confirmed &&
-                    now-t.supported<.72 && fabs(score-.5)<.30 && change<38)
+                if (best && !result.confirmed && vote.confirmed &&
+                    (face || (change<16 && sceneChange<14)) &&
+                    now-t.supported<(change<19 && sceneChange<15 ? 1.15 : .72) && fabs(score-.5)<.30 && change<38)
                     result.confirmed=vote.confirmed;
                 if (still) result.confirmed=result.candidate;
                 t.vote=result;
@@ -276,9 +322,23 @@ static NSArray *analyze(CIImage *image, Options o, unsigned epoch, BOOL hot, BOO
     // Bridge brief detector gaps only on a matching patch. Never overlay
     // an unmatched old box on a newly detected person.
     for (UBTrack *old in pool) {
-        if (old.misses>=2 || now-old.seen>.46 || (!old.vote.confirmed && o.mode!=Everyone)) continue;
+        if (now-old.seen>1.15 || (!old.vote.confirmed && o.mode!=Everyone)) continue;
         double cost;
         CGPoint delta=motion(&prior,&grid,CGRectIsEmpty(old.face)?old.box:old.face,&cost);
+        // Locate the original patch near its predicted *current* position.
+        // Searching around the old detection loses a moving face after two
+        // grid cells, even when every intermediate frame matches.
+        if (old.misses>=2 || now-old.seen>.46) {
+            if (sceneChange>13 || !old.reference) continue;
+            CGRect current=CGRectIsEmpty(old.face) ? old.box : old.face;
+            CGPoint expected=CGPointMake(current.origin.x-old.anchor.origin.x+delta.x,
+                                         current.origin.y-old.anchor.origin.y+delta.y);
+            double drift;
+            CGPoint offset=motionNear(old.reference.bytes,&grid,old.anchor,expected,&drift);
+            if (drift>25 || cost>23) continue;
+            delta=CGPointMake(old.anchor.origin.x+offset.x-current.origin.x,
+                              old.anchor.origin.y+offset.y-current.origin.y);
+        }
         if (cost>23) {
             // One fast turn can change a small patch substantially. Allow
             // one extra sample only when the rest of the scene is stable.
@@ -292,8 +352,10 @@ static NSArray *analyze(CIImage *image, Options o, unsigned epoch, BOOL hot, BOO
             if (!CGRectIntersectsRect(t.box,old.box)) continue;
             // Keep a confirmed face through a brief switch to a body-only
             // detection, without assigning its label to the larger box.
+            BOOL briefBodyConflict=now-old.seen<.20 && sceneChange<14 && cost<16 &&
+                old.vote.confirmed && (t.vote.confirmed ?: t.vote.candidate)==-old.vote.confirmed;
             BOOL fallback = !CGRectIsEmpty(old.face) && CGRectIsEmpty(t.face) &&
-                !t.vote.confirmed && t.vote.candidate*old.vote.confirmed>=0 &&
+                (briefBodyConflict || (!t.vote.confirmed && t.vote.candidate*old.vote.confirmed>=0)) &&
                 CGRectContainsPoint(t.box,CGPointMake(CGRectGetMidX(old.face),CGRectGetMidY(old.face)));
             if (!fallback) occupied=YES;
         }
@@ -412,11 +474,14 @@ static NSArray *render(CIImage *image, NSArray *boxes, Options o) {
 }
 
 static void show(CALayer *layer, CGSize size, NSArray *boxes, UIImage *shape, NSArray *tiles) {
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    [cover removeFromSuperlayer]; cover = nil;
-    [CATransaction commit];
-    if (!tiles.count || !layer.superlayer) return;
+    // A render failure is not a negative detection. Replace the previous
+    // overlay and install its successor within one Core Animation transaction.
+    static double lastPaint;
+    if (boxes.count && !tiles.count && CACurrentMediaTime()-lastPaint<.20) return;
+    if (!tiles.count || !layer.superlayer) {
+        [cover removeFromSuperlayer]; cover=nil;
+        return;
+    }
     CGRect bounds = layer.bounds;
     NSString *gravity = layer == webVideo ? AVLayerVideoGravityResizeAspect : [(AVPlayerLayer *)layer videoGravity];
     CGRect video = bounds;
@@ -427,6 +492,7 @@ static void show(CALayer *layer, CGSize size, NSArray *boxes, UIImage *shape, NS
     }
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
+    [cover removeFromSuperlayer];
     cover = [CALayer layer];
     cover.frame = bounds;
     cover.masksToBounds = YES;
@@ -451,6 +517,7 @@ static void show(CALayer *layer, CGSize size, NSArray *boxes, UIImage *shape, NS
         cover.mask = mask;
     }
     [layer addSublayer:cover];
+    lastPaint=CACurrentMediaTime();
     [CATransaction commit];
 }
 
@@ -461,45 +528,51 @@ static void submit(CALayer *layer, CVPixelBufferRef buffer, NSData *jpeg) {
     if ((!buffer && !jpeg) || layer != active || now < due || atomic_exchange(&busy,true)) return;
     unsigned epoch = generation;
     if (buffer) CVPixelBufferRetain(buffer);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (epoch != generation || layer != active || !opt.mode) {
-            if (buffer) CVPixelBufferRelease(buffer);
-            busy = false; return;
-        }
-        Options o = opt;
-        BOOL useDOM = jpeg && !fullscreen;
-        BOOL hot = NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious;
-        due = now + (hot ? .32 : .125);
-        lastFrame = now;
-        dispatch_async(worker, ^{ @autoreleasepool {
-            os_signpost_interval_begin(logHandle,OS_SIGNPOST_ID_EXCLUSIVE,"Vision");
-            if (!ci) ci = [CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}];
-            CIImage *image = jpeg ? [CIImage imageWithData:jpeg] : [CIImage imageWithCVPixelBuffer:buffer];
-            if (!image || CGRectIsEmpty(image.extent)) {
-                if (buffer) CVPixelBufferRelease(buffer);
-                os_signpost_interval_end(logHandle,OS_SIGNPOST_ID_EXCLUSIVE,"Vision");
-                busy=false; return;
-            }
-            CGSize size = image.extent.size;
-            NSArray *boxes = detect(image,o,epoch,hot);
-            UIImage *shape = o.silhouette && !hot && !o.faces && boxes.count ? silhouette(image,boxes) : nil;
-            NSArray *tiles = useDOM ? nil : render(image,boxes,o);
+    // Capture callbacks already run on the main queue.
+    Options o = opt;
+    BOOL useDOM = jpeg && !fullscreen;
+    BOOL hot = NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious;
+    due = hot ? now+.30 : 0;
+    lastFrame = now;
+    dispatch_async(worker, ^{ @autoreleasepool {
+        os_signpost_interval_begin(logHandle,OS_SIGNPOST_ID_EXCLUSIVE,"Vision");
+        if (!ci) ci = [CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}];
+        CIImage *image = jpeg ? [CIImage imageWithData:jpeg] : [CIImage imageWithCVPixelBuffer:buffer];
+        if (!image || CGRectIsEmpty(image.extent)) {
             if (buffer) CVPixelBufferRelease(buffer);
             os_signpost_interval_end(logHandle,OS_SIGNPOST_ID_EXCLUSIVE,"Vision");
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (epoch == generation && layer == active && CACurrentMediaTime()-now < .4)
-                {
-                    if (useDOM) paintWeb(@"video",videoID,boxes,0,0);
-                    else show(layer,size,boxes,shape,tiles);
-                }
-                busy = false;
-            });
-        }});
-    });
+            busy=false; return;
+        }
+        CGSize size = image.extent.size;
+        NSArray *boxes = detect(image,o,epoch,hot);
+        BOOL retrySoon=needsConfirmation && !hot;
+        BOOL refine = !useDOM && o.silhouette && !hot && !o.faces && boxes.count;
+        NSArray *tiles = useDOM ? nil : render(image,boxes,o);
+        // New silhouettes start with the body rectangle. Refine in place
+        // once Vision has the instance mask, without holding up first paint.
+        if (refine && tiles.count) dispatch_async(dispatch_get_main_queue(), ^{
+            if (epoch==generation && layer==active && !cover && CACurrentMediaTime()-now<.4)
+                show(layer,size,boxes,nil,tiles);
+        });
+        UIImage *shape=refine ? silhouette(image,boxes) : nil;
+        if (buffer) CVPixelBufferRelease(buffer);
+        os_signpost_interval_end(logHandle,OS_SIGNPOST_ID_EXCLUSIVE,"Vision");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (epoch == generation && layer == active && CACurrentMediaTime()-now < .4)
+            {
+                retryFrame=retrySoon;
+                if (useDOM) paintWeb(@"video",videoID,boxes,0,0);
+                else show(layer,size,boxes,shape,tiles);
+            }
+            busy = false;
+        });
+    }});
 }
 
 static void resetVideo(void) {
     generation++; due = 0; lastFrame=0;
+    if (lastBuffer) { CVPixelBufferRelease(lastBuffer); lastBuffer=NULL; }
+    retryFrame=NO; requested=0;
     fullHost=nil;
     [webVideo removeFromSuperlayer]; webVideo=nil; web=nil; waiting=NO; videoID=0;
     [cover removeFromSuperlayer]; cover = nil;
@@ -526,7 +599,7 @@ static WKWebView *visibleBrowser(UIView *v, UIWindow *window) {
 }
 
 static void browserFrame(void) {
-    if (waiting || CACurrentMediaTime()-requested<.11) return;
+    if (waiting) return;
     waiting=YES; requested=CACurrentMediaTime();
     unsigned epoch=generation;
     NSString *script = @"(()=>{let v,r,max=0;for(const e of document.querySelectorAll('video')){"
@@ -536,6 +609,8 @@ static void browserFrame(void) {
     "if(b.right>0&&b.bottom>0&&b.left<innerWidth&&b.top<innerHeight&&a>Math.max(max,4096)){v=e;r=b;max=a}}"
     "if(!v)return null;const c=globalThis.ubCanvas||=document.createElement('canvas');"
     "if(globalThis.ubVideo!==v){globalThis.ubVideo=v;globalThis.ubID=(globalThis.ubID||0)+1;c.width=0}"
+    "if(v.currentTime===globalThis.ubTime&&c.width&&performance.now()-globalThis.ubRead<(v.paused?150:40))return false;"
+    "globalThis.ubTime=v.currentTime;globalThis.ubRead=performance.now();"
     "const s=Math.min(1,448/Math.max(v.videoWidth,v.videoHeight)),w=Math.round(v.videoWidth*s),h=Math.round(v.videoHeight*s);"
     "if(c.width!==w||c.height!==h){c.width=w;c.height=h}"
     "const ctx=c.getContext('2d');ctx.drawImage(v,0,0,w,h);"
@@ -545,7 +620,9 @@ static void browserFrame(void) {
     [web evaluateJavaScript:script inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id value,NSError *error){
         if (epoch!=generation) return;
         waiting=NO;
+        if ([value isEqual:@NO]) return;
         if (![value isKindOfClass:NSArray.class] || [value count]!=7 || !web || CACurrentMediaTime()-requested>.45) {
+            due=CACurrentMediaTime()+.08;
             if (CACurrentMediaTime()-lastFrame>.22) webScript(@"ubMedia.clearVideo()"); return;
         }
         NSArray *a=value;
@@ -602,6 +679,9 @@ static void refresh(void) {
     button.accessibilityLabel = [@"Фильтры · " stringByAppendingString:names[opt.mode]];
     button.backgroundColor = opt.mode ? [UIColor colorWithRed:.18 green:.32 blue:.76 alpha:.9] : [UIColor colorWithWhite:.1 alpha:.8];
 }
+@interface UBController : NSObject
++ (void)tick;
+@end
 static void togglePanel(void) {
     if (panel) { [panel removeFromSuperview]; panel = nil; return; }
     UIWindow *w = button.window;
@@ -647,6 +727,8 @@ static void togglePanel(void) {
                 if (i==4) opt.uncertain=!opt.uncertain;
                 [NSUserDefaults.standardUserDefaults setObject:@[@(opt.mode),@(opt.strength),@(opt.faces),@(opt.uncertain),@(opt.silhouette)] forKey:@"UniversalBlur.v1"];
                 refresh();
+                frameLink.paused=!opt.mode;
+                if (opt.mode) [UBController tick];
                 if (i>=2) togglePanel();
             }] forControlEvents:UIControlEventTouchUpInside];
             [panel addSubview:b];
@@ -654,13 +736,34 @@ static void togglePanel(void) {
     }
     [w addSubview:panel];
 }
-@interface UBController : NSObject
-@end
 @implementation UBController
 + (void)drag:(UIPanGestureRecognizer *)pan {
     CGPoint d = [pan translationInView:button.window];
     button.center = CGPointMake(button.center.x+d.x,button.center.y+d.y);
     [pan setTranslation:CGPointZero inView:button.window];
+}
++ (void)capture:(CADisplayLink *)link {
+    if (!active || busy || CACurrentMediaTime()<due || !opt.mode ||
+        UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) return;
+    if (web) { browserFrame(); return; }
+    if (activeRenderer) {
+        CVPixelBufferRef frame=[activeRenderer copyDisplayedPixelBuffer];
+        if (!frame) return;
+        // Keep one reference to prevent address reuse while comparing frames.
+        if (frame==lastBuffer && !retryFrame && CACurrentMediaTime()-lastFrame<.15) {
+            CVPixelBufferRelease(frame);
+            return;
+        }
+        if (lastBuffer) CVPixelBufferRelease(lastBuffer);
+        lastBuffer=frame;
+        submit(active,frame,nil);
+        return;
+    }
+    if (!output) return;
+    CMTime time=[output itemTimeForHostTime:link.targetTimestamp];
+    if (![output hasNewPixelBufferForItemTime:time]) return;
+    CVPixelBufferRef buf=[output copyPixelBufferForItemTime:time itemTimeForDisplay:NULL];
+    if (buf) { submit(active,buf,nil); CVPixelBufferRelease(buf); }
 }
 + (void)tick {
     UIWindow *w = nil, *base=nil;
@@ -758,7 +861,7 @@ static void togglePanel(void) {
 
 __attribute__((constructor)) static void start(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        worker = dispatch_queue_create("UniversalBlur.analysis",DISPATCH_QUEUE_SERIAL);
+        worker = dispatch_queue_create("UniversalBlur.analysis",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0));
         logHandle = os_log_create("UniversalBlur","performance");
 
         names = @[@"Выкл.",@"Женщин",@"Мужчин",@"Всех",@"Только неопределённых"];
@@ -772,21 +875,11 @@ __attribute__((constructor)) static void start(void) {
         [button addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:UBController.class action:@selector(drag:)]];
         refresh();
         NSRunLoop *loop=NSRunLoop.mainRunLoop;
-        [loop addTimer:[NSTimer timerWithTimeInterval:.4 repeats:YES block:^(NSTimer *t){ [UBController tick]; }] forMode:NSRunLoopCommonModes];
-        [loop addTimer:[NSTimer timerWithTimeInterval:.065 repeats:YES block:^(NSTimer *t){
-            if (busy || CACurrentMediaTime()<due) return;
-            if (web) { browserFrame(); return; }
-            if (activeRenderer) {
-                CVPixelBufferRef frame = [activeRenderer copyDisplayedPixelBuffer];
-                if (frame) { submit(active,frame,nil); CVPixelBufferRelease(frame); }
-                return;
-            }
-            if (!output) return;
-            CMTime time = [output itemTimeForHostTime:CACurrentMediaTime()];
-            if (![output hasNewPixelBufferForItemTime:time]) return;
-            CVPixelBufferRef buf = [output copyPixelBufferForItemTime:time itemTimeForDisplay:NULL];
-            if (buf) { submit(active,buf,nil); CVPixelBufferRelease(buf); }
-        }] forMode:NSRunLoopCommonModes];
+        [loop addTimer:[NSTimer timerWithTimeInterval:.12 repeats:YES block:^(NSTimer *t){ [UBController tick]; }] forMode:NSRunLoopCommonModes];
+        frameLink=[CADisplayLink displayLinkWithTarget:UBController.class selector:@selector(capture:)];
+        frameLink.preferredFrameRateRange=CAFrameRateRangeMake(30,60,60);
+        frameLink.paused=!opt.mode;
+        [frameLink addToRunLoop:loop forMode:NSRunLoopCommonModes];
     });
 }
 

@@ -66,8 +66,20 @@ static void scanWeb(void) {
     if (scanning || outstanding) return;
     scanning=YES;
     unsigned token=pictureEpoch;
-    [web evaluateJavaScript:@"globalThis.ubMedia ? ubMedia.scan() : false" inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id obj,NSError *error){
+    NSString *scan=NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious ?
+        @"globalThis.ubMedia ? ubMedia.scan(false) : false" : @"globalThis.ubMedia ? ubMedia.scan() : false";
+    [web evaluateJavaScript:scan inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id obj,NSError *error){
         if (token!=pictureEpoch) return;
+        if ([obj isKindOfClass:NSArray.class] && [obj count]==9) {
+            NSArray *a=obj;
+            scanning=NO;
+            NSData *jpeg=[[NSData alloc] initWithBase64EncodedString:a[8] options:0];
+            UIImage *img=[UIImage imageWithData:jpeg];
+            if (img.CGImage) processPicture(img.CGImage,NO,^(NSArray *boxes,NSArray *tiles){
+                paintWeb(@"prefetched",[a[0] integerValue],boxes,0,0);
+            });
+            return;
+        }
         if (![obj isKindOfClass:NSArray.class] || [obj count]!=8) {
             scanning=NO;
             if (error || [obj isEqual:@NO]) prepareWeb();
@@ -103,19 +115,20 @@ static void scanWeb(void) {
     }];
 }
 
-static void collectPictures(CALayer *layer, UIWindow *window, NSMutableArray *found) {
+static void collectPictures(CALayer *layer, UIWindow *window, NSMutableArray *found, NSMutableArray *nearby) {
     if (layer.hidden || layer.opacity<.01 || layer==cover || layer==button.layer ||
         layer==active || [layer.name isEqual:@"UBPicture"]) return;
     CGRect rect=[layer convertRect:layer.bounds toLayer:window.layer];
     BOOL visible=CGRectIntersectsRect(rect,window.bounds);
-    if (!visible && layer.masksToBounds) return;
-    if (visible && rect.size.width>=30 && rect.size.height>=30) {
+    BOOL near=!visible && CGRectIntersectsRect(rect,CGRectInset(window.bounds,0,-.65*window.bounds.size.height));
+    if (!visible && !near && layer.masksToBounds) return;
+    if ((visible || (near && rect.size.width>=90 && rect.size.height>=80)) && rect.size.width>=30 && rect.size.height>=30) {
         id source=layer.contents;
         if (source && CFGetTypeID((__bridge CFTypeRef)source)==CGImageGetTypeID() &&
             CGImageGetWidth((__bridge CGImageRef)source)>=32 && CGImageGetHeight((__bridge CGImageRef)source)>=32)
-            [found addObject:layer];
+            [(visible ? found : nearby) addObject:layer];
     }
-    for (CALayer *sub in layer.sublayers) collectPictures(sub,window,found);
+    for (CALayer *sub in layer.sublayers) collectPictures(sub,window,found,nearby);
 }
 
 static void displayPicture(UBPicture *p, NSArray *boxes, NSArray *tiles) {
@@ -147,7 +160,13 @@ static void displayPicture(UBPicture *p, NSArray *boxes, NSArray *tiles) {
 static void scanPictures(UIWindow *window) {
     if (!pictures) pictures=[NSMapTable weakToStrongObjectsMapTable];
     NSMutableArray *found=[NSMutableArray new];
-    collectPictures(window.layer,window,found);
+    NSMutableArray *nearby=[NSMutableArray new];
+    collectPictures(window.layer,window,found,nearby);
+    [found sortUsingComparator:^NSComparisonResult(CALayer *a,CALayer *b){
+        return [@(b.bounds.size.width*b.bounds.size.height) compare:@(a.bounds.size.width*a.bounds.size.height)];
+    }];
+    if (NSProcessInfo.processInfo.thermalState<NSProcessInfoThermalStateSerious)
+        [found addObjectsFromArray:nearby];
     for (CALayer *host in pictures.keyEnumerator.allObjects) {
         UBPicture *p=[pictures objectForKey:host];
         if ([found containsObject:host]) p.lastVisible=CACurrentMediaTime();
@@ -156,11 +175,8 @@ static void scanPictures(UIWindow *window) {
             [pictures removeObjectForKey:host];
         }
     }
-    [found sortUsingComparator:^NSComparisonResult(CALayer *a,CALayer *b){
-        return [@(b.bounds.size.width*b.bounds.size.height) compare:@(a.bounds.size.width*a.bounds.size.height)];
-    }];
     for (CALayer *host in found) {
-        if (outstanding>=2) break;
+        if (outstanding>=(active ? 1 : 2)) break;
         if ([pictures objectForKey:host]) continue;
         UBPicture *p=[UBPicture new]; p.lastVisible=CACurrentMediaTime(); p.host=host; p.source=host.contents; p.bounds=host.bounds;
         [pictures setObject:p forKey:host];

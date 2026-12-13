@@ -53,16 +53,82 @@ int main(void) {
                 if (analyze(fixture(@"face.jpg",0),o,0,NO,YES).count!=1) errors++;
                 if (analyze(fixture(@"face2.png",0),o,0,NO,YES).count!=0) errors++;
             }
-            if (boxes.count != ((i>0 && i<12) || i>24)) errors++;
+            if (boxes.count != (i<12 || i>=24)) errors++;
         }
         o.mode=Men;
         for (int i=0;i<16;i++) {
             NSArray *boxes=detect(fixture(i<8 ? @"face2.png" : @"face.jpg",0),o,2,NO);
             printf("%lu",(unsigned long)boxes.count);
-            if (boxes.count != (i>0 && i<8)) errors++;
+            if (boxes.count != (i<8)) errors++;
         }
         if (analyze(fixture(@"face2.png",0),o,0,NO,YES).count!=1) errors++;
         if (analyze(fixture(@"face.jpg",0),o,0,NO,YES).count!=0) errors++;
+        o.mode=Women;
+        for (int i=0;i<12;i++) {
+            testTime=100+i*.125;
+            simulateMiss=i>=2;
+            NSArray *boxes=detect(sample,o,3,NO);
+            assert(boxes.count==(i<=10));
+        }
+        for (int i=0;i<6;i++) {
+            testTime=110+i*.125;
+            simulateMiss=i>=2;
+            NSArray *boxes=detect(i<5 ? sample : fixture(nil,0),o,4,NO);
+            assert(boxes.count==(i<5));
+        }
+        // Hard cuts at the same coordinates, including a direct switch
+        // from the opposite class without an intervening empty frame.
+        simulateMiss=NO;
+        CIImage *other=fixture(@"face2.png",0);
+        for (int i=0;i<8;i++) {
+            testTime=120+i*.4;
+            assert(!detect(other,o,5,NO).count);
+            testTime+=.1;
+            assert(!detect(other,o,5,NO).count);
+            testTime+=.1;
+            assert(detect(sample,o,5,NO).count==1);
+            testTime+=.1;
+            assert(detect(sample,o,5,NO).count==1);
+        }
+        // A short burst of contrary predictions on identical pixels, then
+        // a real replacement at exactly the same position.
+        int flicker=0, lostMotion=0;
+        for (int pass=0;pass<2;pass++) {
+            o.mode=pass ? Men : Women;
+            for (int i=0;i<30;i++) {
+                testTime=150+pass*5+i/60.;
+                testScore=i>=25 && i<29 ? (pass ? .01 : .99) : NAN;
+                if (detect(pass ? other : sample,o,10+pass,NO).count!=1) flicker++;
+            }
+            testScore=NAN;
+            testTime+=.02;
+            assert(!detect(pass ? sample : other,o,10+pass,NO).count);
+        }
+        o.mode=Women;
+        CGFloat startX=0;
+        for (int i=0;i<17;i++) {
+            testTime=170+i/30.;
+            simulateMiss=i>0;
+            CIImage *moving=fixture(@"face.jpg",-100+(int)round(i*448./72));
+            NSArray *boxes=detect(moving,onlyFace,12,NO);
+            if (boxes.count!=1) { lostMotion++; continue; }
+            CGFloat x=CGRectGetMidX([boxes.firstObject rectValue]);
+            if (!i) startX=x;
+            if (fabs(x-startX-i/72.)>.06) lostMotion++;
+        }
+        simulateMiss=NO;
+        // A persistent correction must eventually supersede the first
+        // prediction even if the underlying image is completely stable.
+        for (int i=0;i<24;i++) {
+            testTime=180+i/30.;
+            testScore=i ? .99 : NAN;
+            NSArray *boxes=detect(sample,o,13,NO);
+            if (i<17) assert(boxes.count==1);
+            if (i>=22) assert(!boxes.count);
+        }
+        testScore=NAN;
+        printf(" opposite_drops=%d moving_drops=%d",flicker,lostMotion);
+        errors+=flicker+lostMotion;
         printf(" errors=%d\n",errors);
         return errors!=0;
     }

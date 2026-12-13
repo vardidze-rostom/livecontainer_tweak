@@ -197,6 +197,22 @@ void LCInstallBraveAudio(void) {
     world = [WKContentWorld worldWithName:@"LCMusicFilter"];
     trackedViews = [NSHashTable weakObjectsHashTable];
     filterQueue = dispatch_queue_create("lc.music.web", DISPATCH_QUEUE_SERIAL);
+    // Arm only the foreground tab. A visibility change alone could be a
+    // switch to another tab and must never start background playback.
+    for (NSNotificationName name in @[UIApplicationWillResignActiveNotification,
+                                    UIApplicationDidEnterBackgroundNotification,
+                                    UIApplicationDidBecomeActiveNotification]) {
+        [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(NSNotification *event) {
+                if (!enabled) return;
+                BOOL leaving = [event.name isEqual:UIApplicationWillResignActiveNotification];
+                NSString *js = [event.name isEqual:UIApplicationDidEnterBackgroundNotification] ?
+                    @"globalThis.lcYouTubeBackground?.(2)" : leaving ? @"globalThis.lcYouTubeBackground?.(true)" : @"globalThis.lcYouTubeBackground?.(false)";
+                for (WKWebView *tab in (leaving ? visibleViews : trackedViews).allObjects)
+                    if ([tab.URL.host isEqual:@"m.youtube.com"])
+                        [tab evaluateJavaScript:js inFrame:nil inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+            }];
+    }
     Method initializer = class_getInstanceMethod(WKWebView.class, @selector(initWithFrame:configuration:));
     Method replacement = class_getInstanceMethod(WKWebView.class, @selector(lc_braveInitWithFrame:configuration:));
     if (initializer && replacement) method_exchangeImplementations(initializer, replacement);

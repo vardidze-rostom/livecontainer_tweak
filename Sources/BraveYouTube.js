@@ -19,6 +19,46 @@
     let processing = false;
     let reported;
     let volumeBeforeMute;
+    let leaving;
+    let background = false;
+    let priorSession;
+    let lastResume = -Infinity;
+    function playbackSession(on) {
+        const session = globalThis.navigator?.audioSession;
+        if (!session) return;
+        try {
+            if (on && priorSession === undefined) {
+                priorSession = session.type;
+                session.type = 'playback';
+            } else if (!on && priorSession !== undefined) {
+                if (session.type === 'playback') session.type = priorSession;
+                priorSession = undefined;
+            }
+        } catch { priorSession = undefined; }
+    }
+    globalThis.lcYouTubeBackground = on => {
+        background = on === 2;
+        if (background) {
+            if (leaving) recoverTransitionPause(leaving.video);
+            return;
+        }
+        leaving = undefined;
+        if (on && enabled && playing && active && !active.video.paused) {
+            leaving = {video: active.video, url: active.url, until: performance.now() + 1500};
+            send('leaving ' + active.video.currentTime.toFixed(2)).catch(() => {});
+        }
+    };
+    function recoverTransitionPause(video) {
+        if (!leaving || leaving.video !== video || !background || !video.paused) return;
+        const request = leaving;
+        leaving = undefined;
+        if (!enabled || video.currentSrc !== request.url || video.ended || video.seeking ||
+            performance.now() > request.until) return;
+        video.play().then(() => {
+            send('resumed ' + video.currentTime.toFixed(2)).catch(() => {});
+            tick();
+        }).catch(() => status('background paused'));
+    }
 
     function status(value) {
         if (value !== reported) {
@@ -261,7 +301,13 @@
 
     function tick() {
         if (!enabled) return;
-        const video = visibleVideo();
+        // Background pages may lose layout. Only follow the already playing
+        // element, never start another video or resume a user pause.
+        const video = background || document.hidden ? active?.video : visibleVideo();
+        if ((background || document.hidden || leaving) && (!video || video.paused || video.ended || video.seeking)) {
+            stop();
+            return;
+        }
         const url = video?.currentSrc;
         const track = (video?.srcObject && media.get(video.srcObject)) || sources.get(url);
         if (active && (active.video !== video || active.url !== url || active.track !== track)) {
@@ -271,11 +317,12 @@
             }
             active = undefined;
         }
-        if (document.hidden || !video || !track?.supported) {
+        if (!video || !track?.supported || (document.hidden && !active)) {
             status(video && url?.startsWith('blob:') ? 'waiting for source' : 'idle');
             return;
         }
         active ??= {video, url, track};
+        playbackSession(true);
         if (!context) context = new AudioContext({sampleRate: 48000});
         const time = video.currentTime;
         const rate = video.playbackRate;
@@ -296,6 +343,10 @@
         }
         if (context.state !== 'running' || rate <= 0 || (video.muted && volumeBeforeMute === undefined)) {
             stop();
+            if (background && context.state === 'interrupted' && performance.now() - lastResume > 3000) {
+                lastResume = performance.now();
+                context.resume().then(tick).catch(() => {});
+            }
             status(video.muted && volumeBeforeMute === undefined ? 'site muted' : 'context ' + context.state);
             return;
         }
@@ -313,7 +364,7 @@
         playing ??= {time, clock: now, rate, nodes: []};
         const {nodes} = playing;
         for (const item of segments) {
-            if (!item.audio || item.start > time + 0.5 || item.start + item.audio.duration <= time + 0.02) continue;
+            if (!item.audio || item.start > time + (background || document.hidden ? 5 : 0.5) || item.start + item.audio.duration <= time + 0.02) continue;
             if (nodes.some(entry => entry.segment === item)) continue;
             const when = Math.max(now, playing.clock + (item.start - playing.time) / rate, nodes.at(-1)?.end ?? now);
             const offset = Math.max(0, playing.time + (when - playing.clock) * rate - item.start);
@@ -333,7 +384,11 @@
             if (!active.lastReport || active.lastReport !== reported) {
                 send(`sync ${route} video=${time.toFixed(2)} start=${nodes[0].segment.start.toFixed(2)}`).catch(() => {});
             }
-            status('filtered ' + route);
+            if (background && (!active.progress || time > active.progress + 10)) {
+                active.progress = time;
+                send('background progress ' + time.toFixed(2)).catch(() => {});
+            }
+            status((background || document.hidden ? 'background filtered ' : 'filtered ') + route);
             active.lastReport = reported;
         } else {
             stop();
@@ -346,6 +401,8 @@
             if (active?.video !== e.target) return;
             stop();
             status(event);
+            if (event === 'pause') recoverTransitionPause(e.target);
+            else leaving = undefined;
         }, true);
     }
     for (const event of ['click', 'touchend', 'pointerup']) {
@@ -354,17 +411,18 @@
             if (context.state !== 'running') context.resume().then(tick).catch(() => {});
         }, true);
     }
-    document.addEventListener('visibilitychange', () => {
-        if (document.hidden) stop();
-    });
+    document.addEventListener('visibilitychange', tick);
 
     globalThis.lcYouTube = on => {
         if (enabled !== on) {
             enabled = on;
             if (on) {
-                heartbeat = setInterval(() => { if (!document.hidden) tick(); }, 50);
+                heartbeat = setInterval(tick, 50);
                 tick();
             } else {
+                leaving = undefined;
+                playbackSession(false);
+                background = false;
                 clearInterval(heartbeat);
                 if (active?.track) for (const segment of active.track.segments) delete segment.parts;
                 stop();
