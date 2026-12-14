@@ -40,7 +40,11 @@ api.photo(full[0],[[.4,.6,.2,.3]],12,0,img.y);
 assert.equal(img.nextSibling,null);
 api.photo(changed[0],[],12,0,img.y);
 assert.ok(scan());
+const player=env.ubVideo;
+api.clearPhotos();
+assert.equal(env.ubVideo,player);
 api.reset();
+assert.equal(env.ubVideo,null);
 console.log('Scroll, occlusion, retry and image reuse passed');
 
 // A decoded thumbnail can be processed before scrolling, even if it
@@ -71,3 +75,25 @@ assert.equal(scan(),null);
 img.y=390;
 assert.equal(scan().length,8);
 console.log('Preload, source replacement and snapshot fallback passed');
+
+let pixels=new Uint8ClampedArray(16*12*4);
+page.createElement=tag=>tag==='canvas' ? {getContext:()=>({
+  drawImage(){},getImageData(){return {data:pixels.slice()}}
+})} : element();
+env.ubVideo=Object.assign(element(),{y:0});
+env.ubID=7;
+api.checkScene({});
+api.video(7,[[.2,.1,.4,.7]],12);
+pixels.fill(240,0,200);
+api.checkScene({});
+assert.ok(env.ubVideo.nextSibling);
+assert.equal(env.ubID,7);
+pixels.fill(180);
+api.checkScene({});
+assert.equal(env.ubID,8);
+assert.equal(env.ubVideo.nextSibling,null);
+api.video(7,[[.2,.1,.4,.7]],12);
+assert.equal(env.ubVideo.nextSibling,null);
+api.video(8,[[.2,.1,.4,.7]],12);
+assert.ok(env.ubVideo.nextSibling);
+console.log('Local motion, scene cut and stale video result passed');

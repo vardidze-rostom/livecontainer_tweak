@@ -58,7 +58,41 @@
         'px;backdrop-filter:' + blur + ';-webkit-backdrop-filter:' + blur;
     });
   }
+  // Detect cuts before sending the JPEG to Vision. A new ID invalidates
+  // both pending results and the native tracker, even on the same player.
+  let probe, previous, previousID;
   globalThis.ubMedia = {
+    checkScene(canvas) {
+      if (!probe) {
+        const sample=document.createElement('canvas');
+        sample.width=16; sample.height=12;
+        probe=sample.getContext('2d',{willReadFrequently:true});
+      }
+      let pixels;
+      try {
+        probe.drawImage(canvas,0,0,16,12);
+        pixels=probe.getImageData(0,0,16,12).data;
+      } catch {
+        // A cross-origin video can taint the canvas for later clips.
+        previous=probe=null;
+        return;
+      }
+      if (previous && previousID===globalThis.ubID) {
+        let changed=0, total=0;
+        for (let i=0;i<pixels.length;i+=4) {
+          const delta=(Math.abs(pixels[i]-previous[i])+Math.abs(pixels[i+1]-previous[i+1])+
+            Math.abs(pixels[i+2]-previous[i+2]))/3;
+          if (delta>28) changed++;
+          total+=delta;
+        }
+        if (changed>110 && total>192*36) {
+          this.clearVideo();
+          globalThis.ubID++;
+        }
+      }
+      previous=pixels;
+      previousID=globalThis.ubID;
+    },
     video(id, boxes, radius) {
       const node = globalThis.ubVideo;
       if (id !== globalThis.ubID || !node) return;
@@ -66,9 +100,13 @@
       paint(movie, boxes, radius);
     },
     clearVideo() { clear(movie); movie = null; },
+    clearPhotos() {
+      photos.forEach(clear); photos.clear(); cache.clear();
+    },
     reset() {
       this.clearVideo();
-      photos.forEach(clear); photos.clear(); cache.clear();
+      this.clearPhotos();
+      previous=probe=null;
       globalThis.ubVideo = null;
       globalThis.ubCanvas = null;
     },

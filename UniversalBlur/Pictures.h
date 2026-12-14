@@ -23,12 +23,17 @@ static void prepareWeb(void) {
     webScript([[NSString alloc] initWithBytes:UniversalBlur_Media_js length:UniversalBlur_Media_js_len encoding:NSUTF8StringEncoding]);
 }
 
-static void clearPictures(void) {
+static void clearPhotos(void) {
     pictureEpoch++;
     scanning=NO;
-    if (web) webScript(@"globalThis.ubMedia?.reset()");
+    if (web) webScript(@"globalThis.ubMedia?.clearPhotos()");
     for (UBPicture *p in pictures.objectEnumerator) [p.overlay removeFromSuperlayer];
     [pictures removeAllObjects];
+}
+
+static void clearPictures(void) {
+    clearPhotos();
+    if (web) webScript(@"globalThis.ubMedia?.reset()");
 }
 
 static void paintWeb(NSString *method, NSInteger key, NSArray *boxes, CGFloat x, CGFloat y) {
