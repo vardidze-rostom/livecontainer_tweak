@@ -8,7 +8,7 @@ pkg="$out/UniversalBlur"
 mkdir -p "$pkg/UBModels"
 (
 cd build/ub
-if [[ ! -d Body.mlpackage || ! -d Face.mlpackage || ${RECONVERT:-0} == 1 ]]; then
+if [[ ! -d BodyResNet.mlpackage || ! -d Body.mlpackage || ! -d Face.mlpackage || ${RECONVERT:-0} == 1 ]]; then
     python3.12 -m venv env
     env/bin/pip install coremltools==9.0 numpy==2.5.5 openvino==2026.5.1 pillow==13.0.0
     while read -r hash file; do
@@ -17,7 +17,7 @@ if [[ ! -d Body.mlpackage || ! -d Face.mlpackage || ${RECONVERT:-0} == 1 ]]; the
     shasum -a 384 -c "$src/checksums"
     env/bin/python "$src/convert.py"
 fi
-for m in Face Body; do xcrun coremlcompiler compile "$m.mlpackage" "$pkg/UBModels"; done
+for m in Face Body BodyResNet; do xcrun coremlcompiler compile "$m.mlpackage" "$pkg/UBModels"; done
 )
 cp UniversalBlur/OpenVINO-LICENSE UniversalBlur/NOTICE LICENSE "$pkg/UBModels/"
 xxd -i UniversalBlur/Media.js > "$out/Media.h"

@@ -1,4 +1,4 @@
 Intel Open Model Zoo, Apache License 2.0
 https://github.com/openvinotoolkit/open_model_zoo/tree/master/models/intel
-age-gender-recognition-retail-0013 and person-attributes-recognition-crossroad-0230
+age-gender-recognition-retail-0013 and person-attributes-recognition-crossroad-0230 and person-attributes-recognition-crossroad-0234
 FP16 2023.0 weights converted to Core ML, auxiliary outputs removed.

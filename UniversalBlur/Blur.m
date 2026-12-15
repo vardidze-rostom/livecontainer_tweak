@@ -43,7 +43,7 @@ static BOOL retryFrame;
 static __weak AVSampleBufferVideoRenderer *activeRenderer;
 #endif
 static CIContext *ci;
-static MLModel *models[2];
+static MLModel *models[3];
 static os_log_t logHandle;
 
 @interface UBTrack : NSObject
@@ -51,38 +51,51 @@ static os_log_t logHandle;
 @property double checked, seen, supported, roll, conflictSince;
 @property UBVote vote;
 @property int misses;
-@property BOOL fromFace;
+@property BOOL fromFace, recovered;
 @property(nonatomic,strong) NSData *reference;
-@property CGRect anchor;
+@property CGRect anchor, measuredBody;
 @end
 @implementation UBTrack
 @end
 
 // Worker queue only. CI coordinates and Vision rectangles both start at bottom left.
-static double classify(CIImage *image, CGRect rect, BOOL face) {
-    if (!models[face]) {
+static double predictAttribute(CIImage *image, CGRect rect, int modelIndex) {
+    if (!models[modelIndex]) {
         Dl_info info = {};
-        if (!dladdr(classify, &info)) return .5;
+        if (!dladdr(predictAttribute, &info)) return .5;
         NSString *base = [@(info.dli_fname) stringByDeletingLastPathComponent];
-        NSString *path = [base stringByAppendingPathComponent:face ? @"UBModels/Face.mlmodelc" : @"UBModels/Body.mlmodelc"];
+        NSString *path = [base stringByAppendingPathComponent:modelIndex==1 ? @"UBModels/Face.mlmodelc" : modelIndex==2 ? @"UBModels/BodyResNet.mlmodelc" : @"UBModels/Body.mlmodelc"];
         MLModelConfiguration *config = [MLModelConfiguration new];
         config.computeUnits = MLComputeUnitsAll;
         NSError *err = nil;
-        models[face] = [MLModel modelWithContentsOfURL:[NSURL fileURLWithPath:path] configuration:config error:&err];
-        if (!models[face]) { NSLog(@"UniversalBlur model error %@",err); return .5; }
+        models[modelIndex] = [MLModel modelWithContentsOfURL:[NSURL fileURLWithPath:path] configuration:config error:&err];
+        if (!models[modelIndex]) { NSLog(@"UniversalBlur model error %@",err); return .5; }
     }
     CGRect crop = CGRectIntersection(image.extent, VNImageRectForNormalizedRect(rect,image.extent.size.width,image.extent.size.height));
     if (crop.size.width < 12 || crop.size.height < 12) return .5;
     CGImageRef pic = [ci createCGImage:image fromRect:crop];
     if (!pic) return .5;
-    MLModel *model = models[face];
+    MLModel *model = models[modelIndex];
     MLImageConstraint *spec = model.modelDescription.inputDescriptionsByName[@"pixels"].imageConstraint;
     MLFeatureValue *input = [MLFeatureValue featureValueWithCGImage:pic constraint:spec options:@{MLFeatureValueImageOptionCropAndScale:@(VNImageCropAndScaleOptionScaleFill)} error:nil];
     CGImageRelease(pic);
     if (!input) return .5;
     id provider = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"pixels":input} error:nil];
     MLMultiArray *scores = [[model predictionFromFeatures:provider error:nil] featureValueForName:@"scores"].multiArrayValue;
-    return scores.count >= 2 ? scores[face ? 1 : 0].doubleValue : .5;
+    return scores.count >= 2 ? scores[modelIndex ? 1 : 0].doubleValue : NAN;
+}
+
+static double classify(CIImage *image, CGRect rect, BOOL face) {
+    double score=predictAttribute(image,rect,face ? 1 : 0);
+    return isfinite(score) ? score : .5;
+}
+
+static double bodyScore(CIImage *image, CGRect rect, BOOL resnet) {
+    if (resnet) {
+        double score=predictAttribute(image,rect,2);
+        if (isfinite(score) && models[2] && fabs(score-.5)>.35) return score;
+    }
+    return classify(image,rect,NO);
 }
 
 // Rotate around the face centre in pixel space, preserving the original
@@ -303,6 +316,17 @@ static NSMutableArray *regions(NSArray *valid,Options o,double now) {
                     r=portraitRegion(t.face,valid);
             }
         }
+        // Avoid extending a body mask over an adjacent confirmed face.
+        if (!o.faces && !CGRectIsEmpty(t.face) && (o.mode==Women || o.mode==Men)) {
+            for (UBTrack *other in valid) {
+                if (other==t || !other.vote.confirmed || other.vote.confirmed!=-t.vote.confirmed ||
+                    CGRectIsEmpty(other.face) || !CGRectIntersectsRect(r,other.face)) continue;
+                CGFloat left=CGRectGetMinX(r), right=CGRectGetMaxX(r);
+                if (CGRectGetMaxX(other.face)<CGRectGetMinX(t.face)) left=CGRectGetMaxX(other.face);
+                if (CGRectGetMinX(other.face)>CGRectGetMaxX(t.face)) right=CGRectGetMinX(other.face);
+                r=CGRectMake(left,r.origin.y,right-left,r.size.height);
+            }
+        }
         r.origin.y = 1-CGRectGetMaxY(r);
         [selected addObject:[NSValue valueWithCGRect:CGRectIntersection(r,CGRectMake(0,0,1,1))]];
     }
@@ -447,6 +471,162 @@ static BOOL titleAcrossFace(CIImage *image, CGRect face) {
     return NO;
 }
 
+// Compare two bands of the torso in person-relative coordinates. This
+// tolerates motion and scale changes without reusing an old screen box.
+static BOOL torsoMatches(const UBGrid *a, CGRect old, const UBGrid *b, CGRect box) {
+    if (MIN(old.size.width,box.size.width)<.13 || MIN(old.size.height,box.size.height)<.34)
+        return NO;
+    int hits=0, chromatic=0;
+    for (int j=0;j<4;j++) for (int i=0;i<5;i++) {
+        double u=.24+.13*i, v=.46+.08*j;
+        int x=floor(24*(old.origin.x+u*old.size.width));
+        int y=floor(24*(1-old.origin.y-v*old.size.height));
+        int xx=floor(24*(box.origin.x+u*box.size.width));
+        int yy=floor(24*(1-box.origin.y-v*box.size.height));
+        if ((unsigned)x>=24 || (unsigned)y>=24 || (unsigned)xx>=24 || (unsigned)yy>=24) continue;
+        const unsigned char *p=a->pixel[y][x], *q=b->pixel[yy][xx];
+        int delta=abs(p[0]-q[0])+abs(p[1]-q[1])+abs(p[2]-q[2]);
+        if (delta<75) {
+            hits++;
+            chromatic+=MAX(p[0],MAX(p[1],p[2]))-MIN(p[0],MIN(p[1],p[2]))>38;
+        }
+    }
+    return hits>=12 && chromatic>=9;
+}
+
+// A face-only detection still gives a scale and position for the
+// shoulders. Use this estimate for matching only, never as a new vote.
+static CGRect trackingBody(UBTrack *t) {
+    return CGRectEqualToRect(t.face,t.box) ? portraitRegion(t.face,nil) : t.box;
+}
+
+static BOOL walkingMatch(UBTrack *old, UBTrack *current, const UBGrid *a,const UBGrid *b) {
+    CGRect from=trackingBody(old),to=trackingBody(current);
+    if (CGRectIsEmpty(from) || CGRectIsEmpty(to) ||
+        fabs(CGRectGetMidX(from)-CGRectGetMidX(to))>.85*MAX(from.size.width,to.size.width) ||
+        fabs(CGRectGetMaxY(from)-CGRectGetMaxY(to))>.20 ||
+        !torsoMatches(a,from,b,to)) return NO;
+    CGPoint expected=CGPointMake(CGRectGetMidX(to)-CGRectGetMidX(from),
+        CGRectGetMidY(to)-CGRectGetMidY(from));
+    CGRect patch=CGRectInset(from,.22*from.size.width,.30*from.size.height);
+    double cost;
+    CGPoint d=motionNear(a,b,patch,expected,&cost);
+    return cost<22 && overlap(CGRectOffset(from,d.x,d.y),to)>.43;
+}
+
+// A small gallery of recent clothing colours, independent of rectangle
+// tracking. Keep only distributions, not frames or person identifiers.
+typedef struct {
+    float bins[64];
+    double time;
+    int label;
+} UBPalette;
+
+static UBPalette wardrobe[24];
+static unsigned wardrobeIndex;
+
+static UBPalette clothing(const UBGrid *grid, CGRect body) {
+    UBPalette p={0};
+    CGRect chest=CGRectMake(body.origin.x+.16*body.size.width,body.origin.y+.28*body.size.height,
+                            .68*body.size.width,.39*body.size.height);
+    int count=0,colour=0;
+    for (int y=0;y<24;y++) for (int x=0;x<24;x++) {
+        if (!CGRectContainsPoint(chest,CGPointMake((x+.5)/24,1-(y+.5)/24))) continue;
+        const unsigned char *v=grid->pixel[y][x];
+        int high=MAX(v[0],MAX(v[1],v[2])),low=MIN(v[0],MIN(v[1],v[2]));
+        colour+=high-low>42;
+        p.bins[(v[0]>>6)*16+(v[1]>>6)*4+(v[2]>>6)]++;
+        count++;
+    }
+    if (count<12 || colour<count*.55) return (UBPalette){0};
+    for (int i=0;i<64;i++) p.bins[i]/=count;
+    p.time=1;
+    return p;
+}
+
+static double similarity(const UBPalette *a,const UBPalette *b) {
+    double sum=0;
+    for (int i=0;i<64;i++) sum+=MIN(a->bins[i],b->bins[i]);
+    return sum;
+}
+
+static void recoverAppearance(NSArray<UBTrack *> *people,const UBGrid *grid,double now) {
+    UBPalette samples[24]={0};
+    NSUInteger n=MIN(people.count,24);
+    for (NSUInteger i=0;i<n;i++) {
+        UBTrack *t=people[i];
+        CGRect r=trackingBody(t);
+        if (r.size.height>=.30 && r.size.width>=.13 && r.size.width<.85)
+            samples[i]=clothing(grid,r);
+    }
+    for (NSUInteger i=0;i<n;i++) {
+        UBTrack *t=people[i];
+        UBPalette *p=&samples[i];
+        if (!p->time || t.vote.confirmed) continue;
+        double pos=0,neg=0;
+        for (int k=0;k<24;k++) {
+            UBPalette *old=&wardrobe[k];
+            if (!old->label || now-old->time>5 || now<old->time) continue;
+            double s=similarity(p,old);
+            if (old->label>0) pos=MAX(pos,s); else neg=MAX(neg,s);
+        }
+        int label=pos>neg ? 1 : -1;
+        if (MAX(pos,neg)<.76 || fabs(pos-neg)<.22 || t.vote.candidate==-label) continue;
+        BOOL unique=YES;
+        for (NSUInteger j=0;j<n;j++)
+            if (i!=j && similarity(p,&samples[j])>.65) unique=NO;
+        if (!unique) continue;
+        // A recovered vote is never evidence for a new gallery entry.
+        t.vote=(UBVote){.confirmed=label};
+        t.recovered=YES;
+        t.supported=0;
+    }
+    for (NSUInteger i=0;i<n;i++) {
+        UBTrack *t=people[i];
+        UBPalette p=samples[i];
+        if (!p.time || CGRectIsEmpty(t.face) || !t.vote.confirmed ||
+            t.vote.candidate!=t.vote.confirmed || t.supported!=now || t.fromFace) continue;
+        p.label=t.vote.confirmed;
+        p.time=now;
+        BOOL repeated=NO;
+        for (int k=0;k<24;k++)
+            if (wardrobe[k].label==p.label && now-wardrobe[k].time<.45 &&
+                similarity(&p,&wardrobe[k])>.75) repeated=YES;
+        if (!repeated) wardrobe[wardrobeIndex++%24]=p;
+    }
+}
+
+// Independent two-frame Vision match. Track only the torso or head,
+// avoiding legs, subtitles and overlapping shoulders. No label is inferred
+// from motion alone and a prediction never extends the original timeout.
+static BOOL trackPatch(CIImage *priorImage, CIImage *current, UBTrack *old, CGPoint *delta) {
+    if (!priorImage || !CGRectEqualToRect(priorImage.extent,CGRectIntegral(current.extent))) return NO;
+    CGRect patch=old.box;
+    if (!CGRectEqualToRect(old.face,old.box)) {
+        patch=CGRectInset(patch,.21*patch.size.width,.29*patch.size.height);
+        patch.origin.y+=.10*old.box.size.height;
+    }
+    patch=CGRectIntersection(patch,CGRectMake(0,0,1,1));
+    if (patch.size.width*current.extent.size.width<22 ||
+        patch.size.height*current.extent.size.height<22 || CGRectIsEmpty(patch)) return NO;
+    VNSequenceRequestHandler *sequence=[VNSequenceRequestHandler new];
+    VNDetectedObjectObservation *seed=[VNDetectedObjectObservation observationWithBoundingBox:patch];
+    VNTrackObjectRequest *request=[[VNTrackObjectRequest alloc] initWithDetectedObjectObservation:seed];
+    request.trackingLevel=VNRequestTrackingLevelAccurate;
+    if (![sequence performRequests:@[request] onCIImage:priorImage error:nil]) return NO;
+    VNDetectedObjectObservation *first=request.results.firstObject;
+    if (!first) return NO;
+    request.inputObservation=first;
+    if (![sequence performRequests:@[request] onCIImage:current error:nil]) return NO;
+    VNDetectedObjectObservation *next=request.results.firstObject;
+    if (!next || next.confidence<.60) return NO;
+    CGRect r=next.boundingBox;
+    CGPoint d=CGPointMake(CGRectGetMidX(r)-CGRectGetMidX(patch),CGRectGetMidY(r)-CGRectGetMidY(patch));
+    if (hypot(d.x,d.y)>.24 || overlap(CGRectOffset(patch,d.x,d.y),r)<.70) return NO;
+    *delta=d;
+    return YES;
+}
+
 static NSArray *videoTracks; // analysis queue only
 static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot, BOOL still, BOOL browser) {
     if (!still) needsConfirmation=NO;
@@ -458,6 +638,9 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
     if (testTime) now=testTime;
 #endif
     NSMutableArray *pool = (!still && epoch == oldEpoch && now-last < .75) ? previous.mutableCopy : [NSMutableArray new];
+    if (!still && (browser || epoch!=oldEpoch || now-last>=.75 || now<last))
+        memset(wardrobe,0,sizeof(wardrobe));
+    static CIImage *priorImage;
     static UBGrid prior;
     UBGrid grid = {0};
     CIImage *tiny = [image imageByApplyingTransform:CGAffineTransformMakeScale(24/image.extent.size.width,24/image.extent.size.height)];
@@ -474,7 +657,7 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
         }
     }
     if (high[0]-low[0]<5 && high[1]-low[1]<5 && high[2]-low[2]<5) {
-        if (!still) { videoTracks=nil; recent=nil; prior=grid; last=now; }
+        if (!still) { memset(wardrobe,0,sizeof(wardrobe)); videoTracks=nil; priorImage=nil; recent=nil; prior=grid; last=now; }
         return @[];
     }
     // A similar patch in the centre of a different shot can look
@@ -539,7 +722,7 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
 #endif
     // Publish the first result for a new shot before the tiled search.
     // Always run the extra search if the main detector found nobody.
-    BOOL deferTiles=cut && (found.count || tracks.count);
+    BOOL deferTiles=cut && found.count && tracks.count<=found.count;
     if (deferTiles) { nextDetail=0; needsConfirmation=YES; }
     BOOL detailPass=NO;
     if (!deferTiles && !still && wide && !hot && image.extent.size.width>=400 && (detailEpoch!=epoch || now>=nextDetail || sceneChange>32)) {
@@ -696,6 +879,35 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                 followTorso=YES;
             }
         }
+        // A fast turn can change the head and the silhouette at once.
+        // Require a unique match in both directions in crowded shots.
+        if (!browser && !still && !o.faces && !followTorso && !cut &&
+            sceneChange<28 && (!face || !CGRectEqualToRect(t.face,t.box) || !best)) {
+            UBTrack *match=nil;
+            for (UBTrack *old in pool) {
+                if (!old.vote.confirmed || now-old.supported>2.5 || now-old.seen>.48 ||
+                    !walkingMatch(old,t,&prior,&grid)) continue;
+                if (match) { match=nil; break; }
+                match=old;
+            }
+            if (match && (!best || best==match || !best.vote.confirmed)) {
+                for (UBTrack *other in tracks)
+                    if (other!=t && walkingMatch(match,other,&prior,&grid)) { match=nil; break; }
+                if (match) { best=match; followTorso=YES; }
+            }
+        }
+        // In a group a profile can reappear with little overlap after a
+        // brief miss. Recover it from a unique local motion match.
+        if (!best && face && !browser && !still && !cut && sceneChange<18 && previous.count>1) {
+            for (UBTrack *old in pool) {
+                if (!old.vote.confirmed || CGRectIsEmpty(old.face) || now-old.seen>.38) continue;
+                double cost;
+                CGPoint step=motionNear(&prior,&grid,old.face,pan,&cost);
+                if (cost>14 || overlap(CGRectOffset(old.face,step.x,step.y),anchor)<.48) continue;
+                if (best) { best=nil; break; }
+                best=old;
+            }
+        }
         // A rapid pan can leave little overlap. Require a fresh, strong
         // prediction of the same class before reconnecting a single face.
         UBTrack *nearby=nil;
@@ -729,17 +941,20 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
         if (!still) {
             t.reference=[NSData dataWithBytes:&grid length:sizeof(grid)];
             t.anchor=anchor;
+            t.measuredBody=t.box;
         }
         if (o.mode != Everyone) {
+            if (best.recovered)
+                best=nil;
             if (best) { t.vote = best.vote; t.checked = best.checked; t.supported=best.supported; }
-            if (followEdge || (followTorso && (!face || now-best.checked<.22))) t.fromFace=YES;
+            if (best && (followEdge || (followTorso && (!face || now-best.checked<.38)))) t.fromFace=YES;
             // Prefer a confirmed face while the same body is continuously
             // tracked. A new face, a cut or a lost body ends this handoff.
             if (!face && best && best.vote.confirmed && now-best.seen<.5 && sceneChange<14 &&
                 change<22 && (!CGRectIsEmpty(best.face) || best.fromFace)) t.fromFace=YES;
             if (!t.fromFace && (sceneChange>25 || change>16 || !t.vote.confirmed || t.vote.doubts || now-t.checked >= (hot ? .85 : .42))) {
                 t.checked = now;
-                double score = face ? faceScore(image,anchor,t.roll) : classify(image,anchor,NO);
+
                 // A profile may show only one eye. Compare a wider head
                 // crop and the independently detected standing figure.
                 BOOL corroborated=NO;
@@ -747,13 +962,20 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                     MAX(1,t.box.size.height*image.extent.size.height);
                 CGFloat relativeHeight=t.box.size.height*image.extent.size.height /
                     MIN(image.extent.size.width,image.extent.size.height);
+                // 0234 expects a standing pedestrian. Retain the small model
+                // for merged seated groups and silhouettes cut by the edge.
+                BOOL clipped=!face && (t.box.origin.x<.025 || CGRectGetMaxX(t.box)>.975);
+                BOOL resnet=!o.faces && (face || fabs(classify(image,t.box,NO)-.5)<.38) && !clipped && ratio<.64 &&
+                    t.box.size.width*image.extent.size.width>=48 &&
+                    (!face || anchor.size.height<t.box.size.height*.32);
+                double score=face ? faceScore(image,anchor,t.roll) : bodyScore(image,anchor,resnet);
                 if (!still && !browser && !o.faces && relativeHeight>.32 &&
                     ratio<.65 && !CGRectEqualToRect(t.face,t.box)) {
                     CGRect upper=t.box;
                     upper.origin.y+=.20*upper.size.height;
                     upper.size.height*=.80;
-                    double body=face ? classify(image,t.box,NO) : score;
-                    double torso=classify(image,upper,NO);
+                    double body=face ? bodyScore(image,t.box,resnet) : score;
+                    double torso=bodyScore(image,upper,resnet);
                     int sign=body>.5 ? 1 : -1;
                     double a=(body-.5)*sign, b=(torso-.5)*sign;
 
@@ -761,7 +983,7 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                         CGRect mid=t.box;
                         mid.origin.y+=.10*mid.size.height;
                         mid.size.height*=.90;
-                        double middle=classify(image,mid,NO);
+                        double middle=bodyScore(image,mid,resnet);
                         // Ignore a single bad crop (e.g. moving legs).
                         double median=MAX(MIN(body,torso),MIN(MAX(body,torso),middle));
                         sign=median>.5 ? 1 : -1;
@@ -791,14 +1013,14 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                         CGRect mid=t.box;
                         mid.origin.y+=.10*mid.size.height;
                         mid.size.height*=.90;
-                        corroborated=(classify(image,mid,NO)-.5)*sign>.36;
+                        corroborated=(bodyScore(image,mid,resnet)-.5)*sign>.36;
                     } else if (!face && tracks.count>1 && relativeHeight>.65 && ratio<.48 &&
                                (t.box.origin.x<.025 || CGRectGetMaxX(t.box)>.975)) {
                         // Only accept a partial silhouette if a third crop agrees.
                         CGRect middle=t.box;
                         middle.origin.y+=.1*middle.size.height;
                         middle.size.height*=.9;
-                        double mid=classify(image,middle,NO);
+                        double mid=bodyScore(image,middle,resnet);
                         corroborated=MIN(a,b)>.11 && MAX(a,b)>.32 && (mid-.5)*sign>.10;
                         if (!corroborated && relativeHeight>.60 && fabs(torso-.5)>.22 &&
                             found.count && ratio<.48) {
@@ -809,7 +1031,7 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                             chest.size.height*=.70;
                             sign=torso>.5 ? 1 : -1;
                             corroborated=(body-.5)*sign>-.09 && (mid-.5)*sign>.025 &&
-                                (classify(image,chest,NO)-.5)*sign>.19;
+                                (bodyScore(image,chest,resnet)-.5)*sign>.19;
                         }
                     }
                     if (corroborated) score=.5+sign*.46;
@@ -841,7 +1063,7 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                     upper.origin.y+=.16*upper.size.height;
                     upper.size.height*=.84;
                     upper=CGRectInset(upper,.06*upper.size.width,0);
-                    double check=classify(image,upper,NO);
+                    double check=bodyScore(image,upper,resnet);
                     if ((check-.5)*(score-.5)<=0 ||
                         (anchor.size.width*image.extent.size.width>.70*anchor.size.height*image.extent.size.height &&
                          fabs(check-.5)<.40)) score=.5;
@@ -859,13 +1081,25 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                         -.18*anchor.size.height),t.roll);
                     if ((check-.5)*(score-.5)<-.08) score=.5;
                 }
+                // A partial body from a tiled pass can duplicate a
+                // stronger face track. Do not start a second mask there.
+                if (!face && !still && !browser && !best.vote.confirmed) {
+                    for (UBTrack *other in tracks) {
+                        if (CGRectIsEmpty(other.face)) continue;
+                        CGRect common=CGRectIntersection(anchor,other.box);
+                        if (common.size.width*common.size.height>.65*anchor.size.width*anchor.size.height) {
+                            score=.5;
+                            break;
+                        }
+                    }
+                }
                 // A body crop can include background along the edges. Accept
                 // borderline votes only if both neighbouring crops agree.
                 if (!face && fabs(score-.5)>=.38 && fabs(score-.5)<.43) {
                     int sign=score>.5 ? 1 : -1;
                     CGFloat dx=.025*anchor.size.width,dy=.025*anchor.size.height;
-                    double inner=classify(image,CGRectInset(anchor,dx,dy),NO);
-                    double outer=classify(image,CGRectInset(anchor,-dx,-dy),NO);
+                    double inner=bodyScore(image,CGRectInset(anchor,dx,dy),resnet);
+                    double outer=bodyScore(image,CGRectInset(anchor,-dx,-dy),resnet);
                     if (sign*(inner-.5)>=.38 && sign*(outer-.5)>=.38)
                         score=.5+sign*.43;
                 }
@@ -936,9 +1170,13 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
         }
         [valid addObject:t];
     }
+    if (!still && !browser && !o.faces && (o.mode==Women || o.mode==Men))
+        recoverAppearance(valid,&grid,now);
+    int remainingMatches=4;
     // Bridge brief detector gaps only on a matching patch. Never overlay
     // an unmatched old box on a newly detected person.
     for (UBTrack *old in pool) {
+        if (old.recovered) continue;
         BOOL keepUnknown=(o.uncertain || o.mode==Unknown) && now-old.seen<.44;
         if (now-old.seen>2.0 || (!old.vote.confirmed && !old.vote.candidate && o.mode!=Everyone && !keepUnknown)) continue;
         double cost;
@@ -968,7 +1206,53 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
         // Locate the original patch near its predicted *current* position.
         // Searching around the old detection loses a moving face after two
         // grid cells, even when every intermediate frame matches.
-        if (old.misses>=2 || now-old.seen>.46) {
+        // When the head disappears, compare the moving torso against the
+        // original detection too. A chain of similar frames alone can drift.
+        BOOL bodyBridge=NO;
+        if (!browser && !o.faces && old.vote.confirmed && old.reference &&
+            !CGRectIsEmpty(old.measuredBody) && (!CGRectIsEmpty(old.face) || old.fromFace) &&
+            now-old.seen<.82 && sceneChange<20 && !cut) {
+            CGRect patch=CGRectInset(old.box,.22*old.box.size.width,.30*old.box.size.height);
+            double local;
+            CGPoint step=motionNear(&prior,&grid,patch,pan,&local);
+            CGRect predicted=CGRectOffset(old.box,step.x,step.y);
+            if (local<17 && torsoMatches(old.reference.bytes,old.measuredBody,&grid,predicted)) {
+                bodyBridge=YES;
+                cost=local;
+                delta=step;
+            }
+        }
+        if (!bodyBridge && !browser && !still && !cut && !o.faces &&
+            old.vote.confirmed && now-old.seen<.68 && sceneChange<24 &&
+            remainingMatches>0 && (cost>17 || old.misses>=1 || valid.count>1)) {
+            CGPoint step;
+            remainingMatches--;
+            if (trackPatch(priorImage,small,old,&step)) {
+                CGRect predicted=CGRectOffset(old.box,step.x,step.y);
+                UBTrack *match=nil;
+                BOOL ambiguous=NO;
+                for (UBTrack *candidate in valid) {
+                    if (overlap(predicted,candidate.box)<.45) continue;
+                    if (match || candidate.vote.confirmed || candidate.vote.candidate==-old.vote.confirmed) {
+                        ambiguous=YES;
+                        break;
+                    }
+                    match=candidate;
+                }
+                if (!ambiguous && match) {
+                    match.vote=old.vote;
+                    match.supported=old.supported;
+                    match.checked=old.checked;
+                    continue;
+                }
+                if (!ambiguous) {
+                    delta=step;
+                    cost=MIN(cost,16.);
+                    bodyBridge=YES;
+                }
+            }
+        }
+        if (!bodyBridge && (old.misses>=2 || now-old.seen>.46)) {
             if ((sceneChange>13 && !(moving && cost<15)) || !old.reference) continue;
             CGRect current=CGRectIsEmpty(old.face) ? old.box : old.face;
             CGPoint expected=CGPointMake(current.origin.x-old.anchor.origin.x+delta.x,
@@ -1059,6 +1343,15 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
         } else recent=nil;
     } else if (selected.count>1) recent=nil;
     prior=grid;
+    // Retain a downscaled copy, never the player's decoded buffer.
+    priorImage=nil;
+    if (!browser && !o.faces && valid.count) {
+        CGImageRef copy=[ci createCGImage:small fromRect:CGRectIntegral(small.extent)];
+        if (copy) {
+            priorImage=[CIImage imageWithCGImage:copy];
+            CGImageRelease(copy);
+        }
+    }
     videoTracks = valid;
     return selected;
 }

@@ -34,6 +34,54 @@ int main(void) {
         UBTrack *neighbor=[UBTrack new];
         neighbor.face=CGRectMake(.04,.44,.25,.25);
         assert(!CGRectIntersectsRect(portraitRegion(portrait,@[neighbor]),neighbor.face));
+        UBGrid red={0},blue={0};
+        for (int y=0;y<24;y++) for (int x=0;x<24;x++) {
+            red.pixel[y][x][0]=200;
+            blue.pixel[y][x][2]=200;
+        }
+        CGRect beforeTurn=CGRectMake(.1,.1,.3,.8), afterTurn=CGRectMake(.2,.15,.25,.7);
+        assert(torsoMatches(&red,beforeTurn,&red,afterTurn));
+        assert(!torsoMatches(&red,beforeTurn,&blue,afterTurn));
+        // The torso moves more than half its width during a turn.
+        // Old and new boxes no longer meet the regular IoU threshold.
+        UBTrack *walker=[UBTrack new], *turned=[UBTrack new];
+        walker.box=beforeTurn;
+        walker.face=CGRectMake(.19,.74,.1,.12);
+        turned.box=CGRectOffset(beforeTurn,.20,0);
+        assert(overlap(walker.box,turned.box)<.22);
+        assert(walkingMatch(walker,turned,&red,&red));
+        assert(!walkingMatch(walker,turned,&red,&blue));
+        turned.box=CGRectOffset(beforeTurn,.48,0);
+        assert(!walkingMatch(walker,turned,&red,&red));
+        walker.vote=(UBVote){.confirmed=1,.candidate=1};
+        walker.supported=10;
+        recoverAppearance(@[walker],&red,10);
+        recoverAppearance(@[turned],&blue,11);
+        assert(!turned.vote.confirmed);
+        UBTrack *similar=[UBTrack new]; similar.box=beforeTurn;
+        recoverAppearance(@[turned,similar],&red,12);
+        assert(!turned.vote.confirmed && !similar.vote.confirmed);
+        recoverAppearance(@[turned],&red,14);
+        assert(turned.recovered && turned.vote.confirmed==1);
+        recoverAppearance(@[similar],&red,16);
+        assert(!similar.vote.confirmed);
+        memset(wardrobe,0,sizeof(wardrobe));
+        UBTrack *leftPerson=[UBTrack new], *rightPerson=[UBTrack new];
+        leftPerson.box=CGRectMake(.1,.1,.52,.8);
+        leftPerson.face=CGRectMake(.32,.68,.12,.14);
+        leftPerson.vote=(UBVote){.confirmed=-1};
+        rightPerson.box=CGRectMake(.38,.1,.52,.8);
+        rightPerson.face=CGRectMake(.56,.68,.12,.14);
+        rightPerson.vote=(UBVote){.confirmed=1};
+        for (int pass=0;pass<2;pass++) {
+            Options mode=o;
+            mode.mode=pass ? Men : Women;
+            NSArray *pair=regions(@[leftPerson,rightPerson],mode,0);
+            assert(pair.count==1);
+            CGRect mask=[pair.firstObject rectValue];
+            assert(CGRectContainsPoint(mask,CGPointMake(pass ? .62 : .38,.25)));
+            assert(!CGRectContainsPoint(mask,CGPointMake(pass ? .43 : .57,.25)));
+        }
         CIImage *sample=fixture(@"face.jpg",0);
         NSArray *body=analyze(sample,o,0,NO,YES);
         Options onlyFace=o; onlyFace.faces=YES;
@@ -320,6 +368,18 @@ int main(void) {
                 NSString *file=[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"bug%d.png",i]];
                 CIImage *frame=[CIImage imageWithContentsOfURL:[NSURL fileURLWithPath:file]];
                 assert(frame);
+                if (i==1) {
+                    UBTrack *person=[UBTrack new];
+                    person.box=CGRectMake(.70,.30,.17,.58);
+                    for (int step=0;step<=4;step++) {
+                        double dx=-step*frame.extent.size.width/48;
+                        CIImage *moved=[[[frame imageByClampingToExtent] imageByApplyingTransform:
+                            CGAffineTransformMakeTranslation(dx,0)] imageByCroppingToRect:frame.extent];
+                        CGPoint delta=CGPointZero;
+                        assert(trackPatch(frame,moved,person,&delta));
+                        assert(fabs(delta.x*frame.extent.size.width-dx)<4);
+                    }
+                }
                 for (int pass=0;pass<2;pass++) {
                     o.mode=pass ? Men : Women;
                     for (int j=0;j<6;j++) {

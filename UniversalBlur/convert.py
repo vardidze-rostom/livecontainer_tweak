@@ -1,4 +1,4 @@
-"""Translate the two pinned OpenVINO IR graphs to Core ML, retaining only attributes."""
+"""Translate the pinned OpenVINO IR graphs to Core ML, retaining only attributes."""
 import xml.etree.ElementTree as ET
 from pathlib import Path
 import numpy as np
@@ -13,7 +13,8 @@ def dims(s):
 
 def convert(path):
     face = path.name.startswith("age")
-    name = "Face" if face else "Body"
+    resnet = path.stem.endswith("0234")
+    name = "Face" if face else "BodyResNet" if resnet else "Body"
     tree = ET.parse(path)
     weights = path.with_suffix(".bin").read_bytes()
     nodes = {n.get("id"): n for n in tree.findall("layers/layer")}
@@ -51,6 +52,12 @@ def convert(path):
                                         ceil_mode=data.get("rounding_type") == "ceil")
             elif op == "Concat":
                 value = mb.concat(values=args, axis=int(data.get("axis")))
+            elif op == "ReduceMean":
+                value = mb.reduce_mean(x=args[0], axes=args[1].tolist(), keep_dims=True)
+            elif op == "Reshape":
+                value = mb.reshape(x=args[0], shape=[int(d.text) for d in node.findall("output/port/dim")])
+            elif op == "MatMul":
+                value = mb.linear(x=args[0], weight=args[1])
             elif op == "ReduceMax":
                 value = mb.reduce_max(x=args[0], axes=args[1].tolist(), keep_dims=data.get("keep_dims") == "true")
             elif op == "SoftMax":
@@ -59,6 +66,9 @@ def convert(path):
                 value = {"ReLU": mb.relu, "Sigmoid": mb.sigmoid}[op](x=args[0])
             cache[key] = value
             return value
+        if resnet:
+            # First attribute head. Gather 405 selects the positive class.
+            return mb.reshape(x=build("400"), shape=[2], name="scores")
         return mb.reshape(x=build("80" if face else "499"), shape=[2 if face else 8], name="scores")
 
     model = ct.convert(graph, minimum_deployment_target=ct.target.iOS16,
@@ -70,11 +80,15 @@ def convert(path):
     for seed in range(3):
         rgb = np.random.default_rng(seed).integers(0, 256, (*shape[2:], 3), dtype=np.uint8)
         out = ref([rgb[:, :, ::-1].transpose(2, 0, 1)[None].astype(np.float32)])
-        expected = next(x.flatten() for k, x in out.items() if ("prob" in k.names if face else x.size == 8))
+        expected = next(x.flatten() for k, x in out.items() if ("prob" in k.names if face else x.size == (7 if resnet else 8)))
         actual = model.predict({"pixels": Image.fromarray(rgb)})["scores"].flatten()
+        if resnet:
+            expected = np.array([1-expected[0], expected[0]])
         print(name, np.max(abs(actual - expected)))
         np.testing.assert_allclose(actual, expected, atol=.02)
 
 
-for xml in sorted(Path(".").glob("*.xml")):
-    convert(xml)
+for line in Path(__file__).with_name("checksums").read_text().splitlines():
+    xml = Path(line.split()[1])
+    if xml.suffix == ".xml":
+        convert(xml)
