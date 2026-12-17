@@ -11,9 +11,12 @@ static inline UBVote UBObserve(UBVote state, double score, int face) {
     int vote = score >= .5 + margin ? 1 : score <= .5 - margin ? -1 : 0;
     if (vote && vote == state.candidate) {
         if (state.count < 4) state.count++;
-    } else {
+    } else if (vote) {
         state.candidate = vote;
-        state.count = vote != 0;
+        state.count = 1;
+    } else if (face) {
+        state.candidate = 0;
+        state.count = 0;
     }
     if (vote && state.count >= (face ? 2 : 3)) {
         state.confirmed = vote;
