@@ -23,6 +23,12 @@ int main(void) {
         v = UBObserve(v,.02,1);
         assert(v.confirmed==-1);
         assert(UBTooLarge(.97,.95));
+        // A fragment cut by an interior crop edge is rejected; the same
+        // fragment at the real frame edge is not.
+        CGSize frameSize=CGSizeMake(360,640), window=CGSizeMake(120,120);
+        assert(clippedByWindow(CGRectMake(40,40,120,120),frameSize,CGRectMake(0,20,30,50),window));
+        assert(!clippedByWindow(CGRectMake(40,40,120,120),frameSize,CGRectMake(30,20,40,50),window));
+        assert(!clippedByWindow(CGRectMake(0,40,120,120),frameSize,CGRectMake(0,20,30,50),window));
         ci = [CIContext contextWithOptions:nil];
         Options o = {Women,2};
         int errors=0;
