@@ -43,15 +43,22 @@ static BOOL retryFrame;
 static __weak AVSampleBufferVideoRenderer *activeRenderer;
 #endif
 static CIContext *ci;
-static MLModel *models[3];
+static MLModel *models[4];
 static os_log_t logHandle;
 
+typedef struct { float v[256]; } UBFacePatch;
 @interface UBTrack : NSObject
+@property UBFacePatch patch;
+@property BOOL hasPatch;
 @property CGRect box, face;
 @property double checked, seen, supported, roll, yaw, pitch, conflictSince;
 @property UBVote vote;
 @property int misses;
-@property BOOL fromFace, recovered;
+@property BOOL fromFace, recovered, altFemale, child, childFirm;
+@property int altRun;
+@property double childChecked, childPrev1, childPrev2;
+@property int childChecks;
+@property double refAt;
 @property(nonatomic,strong) NSData *reference;
 @property CGRect anchor, measuredBody;
 @end
@@ -64,7 +71,8 @@ static double predictAttribute(CIImage *image, CGRect rect, int modelIndex) {
         Dl_info info = {};
         if (!dladdr(predictAttribute, &info)) return .5;
         NSString *base = [@(info.dli_fname) stringByDeletingLastPathComponent];
-        NSString *path = [base stringByAppendingPathComponent:modelIndex==1 ? @"UBModels/Face.mlmodelc" : modelIndex==2 ? @"UBModels/BodyResNet.mlmodelc" : @"UBModels/Body.mlmodelc"];
+        NSString *modelName=modelIndex==1 ? @"Face" : modelIndex==2 ? @"BodyResNet" : @"Body";
+        NSString *path = [base stringByAppendingPathComponent:[NSString stringWithFormat:@"UBModels/%@.mlmodelc",modelName]];
         MLModelConfiguration *config = [MLModelConfiguration new];
         config.computeUnits = MLComputeUnitsAll;
         NSError *err = nil;
@@ -139,6 +147,49 @@ static double faceScoreMirror(CIImage *image, CGRect face, double roll) {
                                face.size.width,face.size.height);
     return faceScore(mirror,mirrored,-roll);
 }
+// FairFace (ResNet-34) is trained on balanced age groups including children;
+// use its age head to keep children out of the Women mask. Input crop must
+// be square, like the model's training pipeline.
+static double faceChild(CIImage *image, CGRect face, double factor, double *teen) {
+    if (!models[3]) {
+        Dl_info info = {};
+        if (!dladdr(faceChild, &info)) return NAN;
+        NSString *base = [@(info.dli_fname) stringByDeletingLastPathComponent];
+        MLModelConfiguration *config = [MLModelConfiguration new];
+        config.computeUnits = MLComputeUnitsAll;
+        NSError *err = nil;
+        models[3] = [MLModel modelWithContentsOfURL:[NSURL fileURLWithPath:
+            [base stringByAppendingPathComponent:@"UBModels/Child.mlmodelc"]] configuration:config error:&err];
+        if (!models[3]) { NSLog(@"UniversalBlur model error %@",err); return NAN; }
+    }
+    CGFloat W=image.extent.size.width, H=image.extent.size.height;
+    CGRect px=VNImageRectForNormalizedRect(face,W,H);
+    CGFloat side=MAX(px.size.width,px.size.height)*factor;
+    CGPoint c=CGPointMake(CGRectGetMidX(px),CGRectGetMidY(px));
+    CGRect crop=CGRectIntersection(CGRectMake(c.x-side/2,c.y-side/2,side,side),image.extent);
+    if (CGRectIsEmpty(crop) || MIN(crop.size.width,crop.size.height)<24) return NAN;
+    CGImageRef pic=[ci createCGImage:image fromRect:crop];
+    if (!pic) return NAN;
+    MLImageConstraint *spec=models[3].modelDescription.inputDescriptionsByName[@"pixels"].imageConstraint;
+    MLFeatureValue *input=[MLFeatureValue featureValueWithCGImage:pic constraint:spec options:@{MLFeatureValueImageOptionCropAndScale:@(VNImageCropAndScaleOptionScaleFill)} error:nil];
+    CGImageRelease(pic);
+    if (!input) return NAN;
+    MLDictionaryFeatureProvider *provider=[[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"pixels":input} error:nil];
+    MLMultiArray *scores=[[models[3] predictionFromFeatures:provider error:nil] featureValueForName:@"scores"].multiArrayValue;
+    if (scores.count<18) return NAN;
+    double top=-DBL_MAX;
+    for (int i=9;i<18;i++) top=MAX(top,scores[i].doubleValue);
+    double sum=0, child=0, older=0;
+    for (int i=9;i<18;i++) {
+        double e=exp(scores[i].doubleValue-top);
+        sum+=e;
+        if (i<12) child+=e;
+        if (i==11) older=e;
+    }
+    if (teen) *teen=sum>0 ? older/sum : NAN;
+    return sum>0 ? child/sum : NAN;
+}
+
 static double faceScoreConsensusWithOriginal(CIImage *image, CGRect face, double roll, double *original) {
     double first=faceScore(image,face,roll);
     double second=faceScoreMirror(image,face,roll);
@@ -332,15 +383,54 @@ static NSArray *figureRegions(CIImage *image) {
 
 // Written and read on the serial analysis queue, never by photo jobs.
 static BOOL needsConfirmation;
+// Small normalized face patches from confirmed women in this video. They
+// recover the same person after a cut when the age/gender model is
+// inconsistent on a small or low-contrast face.
+enum { MaxFaceRefs=32 };
+static UBFacePatch faceRefs[MaxFaceRefs];
+static int faceRefCount, faceRefNext;
+static unsigned faceRefEpoch;
+static BOOL faceRefReady;
+static BOOL facePatch(CIImage *image, CGRect rect, UBFacePatch *out) {
+    CGRect r=CGRectIntersection(rect,CGRectMake(0,0,1,1));
+    if (r.size.width<.18 || r.size.height<.10) return NO;
+    CGRect px=VNImageRectForNormalizedRect(r,image.extent.size.width,image.extent.size.height);
+    if (px.size.width<12 || px.size.height<12) return NO;
+    unsigned char buf[16*16*4];
+    CIImage *small=[image imageByApplyingTransform:CGAffineTransformMake(
+        16/px.size.width,0,0,16/px.size.height,
+        -px.origin.x*16/px.size.width,-px.origin.y*16/px.size.height)];
+    [ci render:small toBitmap:buf rowBytes:64 bounds:CGRectMake(0,0,16,16) format:kCIFormatRGBA8 colorSpace:nil];
+    double sum=0, sum2=0, gray[256];
+    for (int i=0;i<256;i++) {
+        gray[i]=(buf[i*4]+buf[i*4+1]+buf[i*4+2])/3.;
+        sum+=gray[i]; sum2+=gray[i]*gray[i];
+    }
+    double mean=sum/256, var=sum2/256-mean*mean;
+    if (var<6) return NO;
+    double sd=sqrt(var);
+    for (int i=0;i<256;i++) out->v[i]=(float)((gray[i]-mean)/sd);
+    return YES;
+}
+static double facePatchSimilarity(const UBFacePatch *a, const UBFacePatch *b) {
+    double dot=0;
+    for (int i=0;i<256;i++) dot+=a->v[i]*b->v[i];
+    return dot/256.;
+}
 // Visible video band in top-left normalized coordinates. White margins
 // baked into a vertical canvas must not be blurred.
 static CGRect videoContent = {0,0,1,1};
+// Several photo-like bands can coexist when an article panel sits below the
+// clip. Pick the band that actually contains the tracked face.
+static CGRect contentBands[8];
+static int contentBandCount;
 // Every track carries a vote for either filter, even when hidden.
 static NSMutableArray *regions(NSArray *valid,Options o,double now) {
     CGRect unit=CGRectMake(0,0,1,1);
     NSMutableArray *selected = [NSMutableArray new];
     NSMutableArray<UBTrack *> *owners = [NSMutableArray new];
     for (UBTrack *t in valid) {
+        if (o.mode==Women && t.child) continue;
         if (o.mode != Everyone) {
             int label = t.vote.confirmed;
             if (!label && now-t.checked>.44) continue;
@@ -417,7 +507,20 @@ static NSMutableArray *regions(NSArray *valid,Options o,double now) {
             }
         }
         r.origin.y = 1-CGRectGetMaxY(r);
-        r = CGRectIntersection(r,videoContent);
+        CGRect limit=videoContent;
+        CGRect source=CGRectIsEmpty(t.face) ? t.box : t.face;
+        CGRect f=CGRectMake(source.origin.x,1-CGRectGetMaxY(source),source.size.width,source.size.height);
+        CGFloat best=0;
+        CGRect band=videoContent;
+        for (int i=0;i<contentBandCount;i++) {
+            CGRect common=CGRectIntersection(contentBands[i],f);
+            CGFloat a=common.size.width*common.size.height;
+            if (a>best) { best=a; band=contentBands[i]; }
+        }
+        if (best>0) limit=band;
+        else if (!CGRectContainsPoint(limit,CGPointMake(CGRectGetMidX(f),CGRectGetMidY(f))))
+            limit=unit;
+        r = CGRectIntersection(r,limit);
         if (CGRectIsEmpty(r)) continue;
         [selected addObject:[NSValue valueWithCGRect:CGRectIntersection(r,CGRectMake(0,0,1,1))]];
         [owners addObject:t];
@@ -796,6 +899,16 @@ static BOOL trackPatch(CIImage *priorImage, CIImage *current, UBTrack *old, CGPo
 
 static NSArray *videoTracks; // analysis queue only
 static double lastCutTime;
+// Older face detector returns a wider face box; used only as a second
+// opinion for large frontal faces where the main detector can be confident
+// but wrong on appearance.
+static NSArray<VNFaceObservation *> *revision2Faces(CIImage *image) {
+    VNDetectFaceRectanglesRequest *request=[VNDetectFaceRectanglesRequest new];
+    request.revision=2;
+    VNImageRequestHandler *handler=[[VNImageRequestHandler alloc] initWithCIImage:image options:@{}];
+    if (![handler performRequests:@[request] error:nil]) return nil;
+    return request.results;
+}
 static BOOL holdMask;
 static CGRect lastMask;
 static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot, BOOL still, BOOL browser) {
@@ -810,29 +923,55 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
     NSMutableArray *pool = (!still && epoch == oldEpoch && now-last < .75) ? previous.mutableCopy : [NSMutableArray new];
     if (!still && (browser || epoch!=oldEpoch || now-last>=.75 || now<last))
         memset(wardrobe,0,sizeof(wardrobe));
+    if (!still && !browser) {
+        if (!faceRefReady || epoch!=faceRefEpoch) {
+            faceRefReady=YES; faceRefEpoch=epoch; faceRefCount=0; faceRefNext=0;
+        }
+    }
     static CIImage *priorImage;
     static UBGrid prior;
     static double priorSceneChange;
     UBGrid grid = {0};
     CIImage *tiny = [image imageByApplyingTransform:CGAffineTransformMakeScale(24/image.extent.size.width,24/image.extent.size.height)];
     [ci render:tiny toBitmap:&grid rowBytes:96 bounds:CGRectMake(0,0,24,24) format:kCIFormatRGBA8 colorSpace:nil];
+    // Dark fraction outside solid letterbox/pillarbox bars. Bars hide most
+    // of a vertical-frame grid and would otherwise mask dark background.
+    int darkCells=0, contentCells=0;
+    for (int y=0;y<24;y++) {
+        int rowDark=0, rowCells=0;
+        for (int x=0;x<24;x++) {
+            const unsigned char *p=grid.pixel[y][x];
+            rowDark += p[0]+p[1]+p[2] < 75;
+            rowCells++;
+        }
+        if (rowDark==rowCells) continue;
+        darkCells+=rowDark; contentCells+=rowCells;
+    }
+    double darkFraction=contentCells ? darkCells/(double)contentCells : 1.;
     videoContent = CGRectMake(0,0,1,1);
+    contentBandCount=0;
     if (!still && !browser) {
-        // Track the longest run of photo-like rows (white margins have
-        // only a few icons or captions).
+        // Track photo-like runs of rows (white margins have only a few
+        // icons or captions). Keep all bands for per-face selection.
         int bestStart=-1,bestLen=0,curStart=-1,curLen=0;
-        for (int y=0;y<24;y++) {
+        for (int y=0;y<=24;y++) {
             int colored=0;
-            for (int x=0;x<24;x++) {
+            if (y<24) for (int x=0;x<24;x++) {
                 const unsigned char *p=grid.pixel[y][x];
                 int lo=MIN(p[0],MIN(p[1],p[2])), hi=MAX(p[0],MAX(p[1],p[2]));
                 if (lo<228 || hi-lo>26) colored++;
             }
-            if (colored>15) {
+            if (y<24 && colored>15) {
                 if (curStart<0) { curStart=y; curLen=0; }
                 curLen++;
-                if (curLen>bestLen) { bestLen=curLen; bestStart=curStart; }
-            } else curStart=-1;
+            } else {
+                if (curLen>=4 && curLen<=20) {
+                    if (curLen>bestLen) { bestLen=curLen; bestStart=curStart; }
+                    if (contentBandCount<8)
+                        contentBands[contentBandCount++]=CGRectMake(0,curStart/24.,1,curLen/24.);
+                }
+                curStart=-1; curLen=0;
+            }
         }
         if (bestStart>=2 && 24-(bestStart+bestLen)>=2 && bestLen>=4 && bestLen<=20)
             videoContent = CGRectMake(0,bestStart/24.,1,bestLen/24.);
@@ -857,14 +996,30 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
     double rawSceneChange=sceneChange;
     BOOL motionChange=priorSceneChange>14 && sceneChange<priorSceneChange*1.9;
     BOOL cut=NO;
-    if (!still && !browser && pool.count && sceneChange>18 && !motionChange) {
-        int changed=0;
-        for (int y=0;y<24;y++) for (int x=0;x<24;x++) {
-            int delta=0;
-            for (int k=0;k<3;k++) delta+=abs(grid.pixel[y][x][k]-prior.pixel[y][x][k]);
-            changed+=delta>3*24;
+    double contentChangedFraction=0, contentSceneChange=0;
+    {
+        int changed=0, cells=0, sum=0;
+        for (int y=0;y<24;y++) {
+            int rowDark=0;
+            for (int x=0;x<24;x++) {
+                const unsigned char *a=prior.pixel[y][x], *b=grid.pixel[y][x];
+                if (a[0]+a[1]+a[2]<75 && b[0]+b[1]+b[2]<75) rowDark++;
+            }
+            if (rowDark==24) continue;
+            for (int x=0;x<24;x++) {
+                int delta=0;
+                for (int k=0;k<3;k++) delta+=abs(grid.pixel[y][x][k]-prior.pixel[y][x][k]);
+                changed+=delta>3*24;
+                sum+=delta;
+                cells++;
+            }
         }
-        cut=changed>24*24*.30;
+        if (cells>0) {
+            contentChangedFraction=changed/(double)cells;
+            contentSceneChange=sum/(3.*cells);
+        }
+        if (!still && !browser && pool.count && (sceneChange>18 || contentSceneChange>18) && !motionChange)
+            cut=cells>0 && changed>cells*.30;
     }
     // Estimate a common pan away from the screen edges. Accept only
     // shifts that substantially improve the fit across the central image.
@@ -876,7 +1031,9 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
         if (cost<21 && cost<.72*difference(&prior,&grid,core) && (d.x || d.y)) {
             double globalCost;
             motionNear(&prior,&grid,CGRectInset(unit,.15,.15),d,&globalCost);
-            if (!cut || globalCost<14) {
+            // Black bars lower the global pan cost. Do not let them cancel
+            // a real cut in a letterboxed clip.
+            if (!cut || (globalCost<14 && contentChangedFraction<.55)) {
                 pan=d;
                 cut=NO;
                 sceneChange=MIN(sceneChange,cost);
@@ -941,6 +1098,11 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
     static unsigned fallbackEpoch;
     BOOL fallback=!o.faces && (still || (!browser && !hot && tracks.count<3) || (!tracks.count && !found.count) ||
         (pool.count>tracks.count && pool.count>found.count));
+    // On a cut the main face result is enough to start a mask; the extra
+    // segmentation pass can wait for the next frame instead of adding delay.
+    if (cut && found.count && tracks.count<=found.count) fallback=NO;
+    NSArray *figures=nil;
+    BOOL figuresDone=NO;
 #if TARGET_OS_OSX
     if (simulateMiss) fallback=NO;
     if (!CGRectIsEmpty(testBody)) {
@@ -950,7 +1112,8 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
 #endif
     if (fallback && (cut || still || epoch!=fallbackEpoch || now>=nextFallback || sceneChange>25)) {
         if (!still) { fallbackEpoch=epoch; nextFallback=now+(hot ? .45 : .12); }
-        for (NSValue *value in figureRegions(small)) {
+        figures=figureRegions(small); figuresDone=YES;
+        for (NSValue *value in figures) {
             UBTrack *t=[UBTrack new];
 #if TARGET_OS_OSX
             t.box=value.rectValue;
@@ -993,7 +1156,8 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
         for (UBTrack *t in tracks)
             if (!CGRectIsEmpty(t.face) && CGRectEqualToRect(t.box,t.face)) { hasFaceOnly=YES; break; }
         if (hasFaceOnly) {
-            for (NSValue *value in figureRegions(small)) {
+            if (!figuresDone) { figures=figureRegions(small); figuresDone=YES; }
+            for (NSValue *value in figures) {
 #if TARGET_OS_OSX
                 CGRect region=value.rectValue;
 #else
@@ -1024,6 +1188,8 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
             }
         }
     }
+    NSArray<VNFaceObservation *> *altFaces=nil;
+    BOOL altAttempted=NO;
     NSMutableArray *valid = [NSMutableArray new];
     // Remember established people before matching consumes the pool.
     // Detectors often split one walking person into several partial boxes;
@@ -1063,6 +1229,50 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
         CGRect anchor = face ? t.face : t.box;
         BOOL profileFace = face && (fabs(t.yaw)>.8 || fabs(t.pitch)>.7);
         BOOL weakFace = profileFace || (face && MAX(anchor.size.width,anchor.size.height)<.12);
+        BOOL altLow=NO;
+        if (face && !still && !browser && anchor.size.width>=.18 && anchor.size.height>=.10) {
+            UBFacePatch curPatch;
+            if (facePatch(image,anchor,&curPatch)) { t.patch=curPatch; t.hasPatch=YES; }
+        }
+        if (face && !still && !browser && (o.mode==Women || o.mode==Men) &&
+            darkFraction<.70 && fabs(t.yaw)<=1.35 && fabs(t.pitch)<=.70 &&
+            anchor.size.width>=.18 && anchor.size.height>=.10) {
+            if (anchor.origin.y>=.02) {
+                if (!altAttempted) { altFaces=revision2Faces(small); altAttempted=YES; }
+                VNFaceObservation *alt=nil; CGFloat altOverlap=0;
+                for (VNFaceObservation *f in altFaces) {
+                    CGFloat v=overlap(anchor,f.boundingBox);
+                    if (v>altOverlap) { altOverlap=v; alt=f; }
+                }
+                if (alt && altOverlap>=.3) {
+                    CGRect r=alt.boundingBox;
+                    double a=faceScore(image,r,alt.roll.doubleValue);
+                    double b=faceScoreMirror(image,r,alt.roll.doubleValue);
+                    if (MIN(a,b)<=.75) {
+                        // Large frontal faces keep the original second-opinion
+                        // rule that worked reliably on device; smaller/profile
+                        // faces also require the main model to agree.
+                        BOOL legacy=darkFraction<.55 && anchor.size.width>=.35 &&
+                            anchor.size.height>=.20 && anchor.origin.y>=.02 &&
+                            anchor.origin.y<.55 && fabs(t.yaw)<=.80 && fabs(t.pitch)<=.70;
+                        if (legacy) altLow=YES;
+                        else {
+                            double m1=faceScore(image,anchor,t.roll);
+                            double m2=faceScoreMirror(image,anchor,t.roll);
+                            altLow=MIN(m1,m2)<=(fabs(t.yaw)<=.80 ? .60 : .75);
+                        }
+                    }
+                }
+            }
+            if (!altLow && faceRefCount && t.hasPatch) {
+                UBFacePatch cur=t.patch;
+                for (int k=0;k<faceRefCount;k++)
+                    if (facePatchSimilarity(&cur,&faceRefs[k])>=.90) { altLow=YES; break; }
+            }
+        }
+#if TARGET_OS_OSX
+        if (isfinite(testScore)) altLow=NO;
+#endif
         UBTrack *best = nil;
         CGFloat threshold = face ? .12 : .45;
         for (UBTrack *old in pool) {
@@ -1224,8 +1434,8 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                         if (!CGRectIsEmpty(t.face)) {
                             CGFloat fx=fabs(CGRectGetMidX(old.face)-CGRectGetMidX(t.face));
                             CGFloat fy=fabs(CGRectGetMidY(old.face)-CGRectGetMidY(t.face));
-                            CGFloat fw=MAX(old.face.size.width,t.face.size.width);
-                            CGFloat fh=MAX(old.face.size.height,t.face.size.height);
+                            CGFloat fw=MIN(old.face.size.width,t.face.size.width);
+                            CGFloat fh=MIN(old.face.size.height,t.face.size.height);
                             if (overlap(old.face,t.face)<.05 &&
                                 (fx>1.2*fw || fy>1.2*fh)) continue;
                         } else if (!CGRectContainsPoint(newBody,CGPointMake(CGRectGetMidX(old.face),
@@ -1296,13 +1506,65 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
         if (o.mode != Everyone) {
             if (best.recovered)
                 best=nil;
-            if (best) { t.vote = best.vote; t.checked = best.checked; t.supported=best.supported; }
+            if (best) {
+                BOOL sameLook=YES;
+                if (face && best.hasPatch && t.hasPatch) {
+                    UBFacePatch cur=t.patch, old=best.patch;
+                    if (facePatchSimilarity(&cur,&old)<.50) sameLook=NO;
+                }
+                t.vote = best.vote; t.checked = best.checked; t.supported=best.supported;
+                t.altFemale = sameLook ? best.altFemale : NO;
+                t.altRun = sameLook ? best.altRun : 0;
+                t.child = best.child;
+                t.childFirm = best.childFirm;
+                t.childChecked = best.childChecked;
+                t.childPrev1 = best.childPrev1;
+                t.childPrev2 = best.childPrev2;
+                t.childChecks = best.childChecks;
+            }
+            if (face && !still && !browser && o.mode==Women &&
+                (t.childChecked==0 || now-t.childChecked>=.25)) {
+                double teen=0;
+                double p=faceChild(image,anchor,1.2,&teen);
+                if (isfinite(p)) {
+                    double prev1=t.childPrev1, prev2=t.childPrev2;
+                    int checks=t.childChecks;
+                    int n=MIN(3,checks+1);
+                    double avg=(p+(checks>=1?prev1:0)+(checks>=2?prev2:0))/n;
+                    // FairFace is not reliable on heavily overlaid faces; require
+                    // three checks or a clean first frame, and keep a child track suppressed
+                    // until the rolling average falls below the noise floor. A single
+                    // strong false positive on an adult track is cleared on the next check.
+                    BOOL strong=p>=.90 || (checks==0 && (p>=.75 || (p>=.70 && teen>=.55)));
+                    BOOL sustained=checks>=2 && avg>=.70;
+                    if (strong || sustained) {
+                        t.child=YES;
+                        if (p>=.75 && (prev1>=.75 || checks>=2)) t.childFirm=YES;
+                    } else if (t.child && ((!t.childFirm && p<.50) || (checks>=2 && avg<.35))) {
+                        t.child=NO; t.childFirm=NO;
+                    }
+                    t.childPrev2=checks>=1 ? prev1 : 0;
+                    t.childPrev1=p;
+                    if (checks<3) t.childChecks=checks+1;
+                }
+                t.childChecked=now;
+            }
             if (best && (followEdge || followContinuity ||
                 (followTorso && (!face || now-best.checked<.38)))) t.fromFace=YES;
             // Prefer a confirmed face while the same body is continuously
             // tracked. A new face, a cut or a lost body ends this handoff.
             if (!face && best && best.vote.confirmed && now-best.seen<.5 && sceneChange<14 &&
                 change<22 && (!CGRectIsEmpty(best.face) || best.fromFace)) t.fromFace=YES;
+            if (!t.altFemale && !t.child) {
+                if (altLow) {
+                    if (++t.altRun>=2) { t.altFemale=YES; t.altRun=0; }
+                } else t.altRun=0;
+            }
+            if (t.altFemale && t.vote.confirmed!=-1) {
+                t.vote=(UBVote){.confirmed=-1,.candidate=-1,.count=2};
+                t.supported=now;
+            }
+            BOOL altFemale=t.altFemale;
             if (!t.fromFace && (sceneChange>25 || change>16 || !t.vote.confirmed || t.vote.doubts || now-t.checked >= (hot ? .85 : .42))) {
                 t.checked = now;
 
@@ -1636,8 +1898,21 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                     now-t.supported<(change<19 && sceneChange<15 ? 2.0 : 1.1) && fabs(score-.5)<.30 && change<38)
                     result.confirmed=vote.confirmed;
                 if (still) result.confirmed=result.candidate;
+                if (altFemale) {
+                    result=(UBVote){.confirmed=-1,.candidate=-1,.count=2,.doubts=0};
+                    t.supported=now;
+                }
                 t.vote=result;
             }
+        }
+        if (!still && !browser && (o.mode==Women || o.mode==Men) &&
+            t.vote.confirmed==-1 && !CGRectIsEmpty(t.face) && t.hasPatch &&
+            t.face.size.width>=.18 && t.face.size.height>=.10 && fabs(t.yaw)<=.80 &&
+            now-t.refAt>=.5) {
+            faceRefs[faceRefNext % MaxFaceRefs]=t.patch;
+            faceRefNext++;
+            if (faceRefCount<MaxFaceRefs) faceRefCount++;
+            t.refAt=now;
         }
         [valid addObject:t];
     }
@@ -1817,7 +2092,8 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
         int target=o.mode==Women ? -1 : 1;
         CGPoint center=CGPointMake(CGRectGetMidX(patch),CGRectGetMidY(patch));
         for (UBTrack *t in valid) {
-            if ((t.vote.candidate==-target || t.vote.confirmed==-target) &&
+            if (((t.vote.candidate==-target || t.vote.confirmed==-target) ||
+                 (o.mode==Women && t.child)) &&
                 (CGRectContainsPoint(t.box,center) || overlap(t.box,patch)>.55)) conflict=YES;
         }
         if (!clipped && !conflict && cost<48) {
@@ -1846,7 +2122,7 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
         } else if (!cut && !CGRectIsEmpty(lastMask)) {
             BOOL near=NO;
             for (UBTrack *t in valid) {
-                if (t.misses) continue;
+                if (t.misses || (o.mode==Women && t.child)) continue;
                 CGRect top=CGRectMake(t.box.origin.x,1-CGRectGetMaxY(t.box),t.box.size.width,t.box.size.height);
                 if (CGRectIntersectsRect(top,lastMask)) { near=YES; break; }
             }
@@ -2058,7 +2334,7 @@ static void submit(CALayer *layer, CVPixelBufferRef buffer, NSData *jpeg) {
         // New silhouettes start with the body rectangle. Refine in place
         // once Vision has the instance mask, without holding up first paint.
         if (refine && tiles.count) dispatch_async(dispatch_get_main_queue(), ^{
-            if (epoch==generation && opt.mode==o.mode && layer==active && !cover && CACurrentMediaTime()-now<.4)
+            if (epoch==generation && opt.mode==o.mode && layer==active && !cover && CACurrentMediaTime()-now<.9)
                 show(layer,size,boxes,nil,tiles);
         });
         UIImage *shape=refine ? silhouette(image,boxes) : nil;
@@ -2075,7 +2351,7 @@ static void submit(CALayer *layer, CVPixelBufferRef buffer, NSData *jpeg) {
                 busy=false;
                 return;
             }
-            if (epoch == generation && (useDOM && previewMode ? previewMode : opt.mode)==o.mode && layer == active && CACurrentMediaTime()-now < .4)
+            if (epoch == generation && (useDOM && previewMode ? previewMode : opt.mode)==o.mode && layer == active && CACurrentMediaTime()-now < .9)
             {
                 alternate=nextBoxes; alternateTime=now; alternateMode=other.mode; alternateEpoch=epoch;
                 retryFrame=retrySoon;
