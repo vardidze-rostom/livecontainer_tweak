@@ -23,6 +23,12 @@ int main(void) {
         v = UBObserve(v,.02,1);
         assert(v.confirmed==-1);
         assert(UBTooLarge(.97,.95));
+        // A fragment cut by an interior crop edge is rejected; the same
+        // fragment at the real frame edge is not.
+        CGSize frameSize=CGSizeMake(360,640), window=CGSizeMake(120,120);
+        assert(clippedByWindow(CGRectMake(40,40,120,120),frameSize,CGRectMake(0,20,30,50),window));
+        assert(!clippedByWindow(CGRectMake(40,40,120,120),frameSize,CGRectMake(30,20,40,50),window));
+        assert(!clippedByWindow(CGRectMake(0,40,120,120),frameSize,CGRectMake(0,20,30,50),window));
         ci = [CIContext contextWithOptions:nil];
         Options o = {Women,2};
         int errors=0;
@@ -400,6 +406,27 @@ int main(void) {
                 }
             }
         }
+        // Voice fusion and person-memory helpers.
+        UBFacePatch sp;
+        for (int i=0;i<256;i++) sp.v[i]=1.0f;
+        assert(ubvFuseScore(.45,YES,.90,100,101)<.30);
+        assert(ubvFuseScore(.95,YES,.90,100,101)>.70);
+        assert(ubvFuseScore(.04,YES,.05,100,101)>.20);
+        assert(ubvFuseScore(.04,YES,.35,100,101)==.5);
+        assert(ubvFuseScore(.04,YES,.49,100,101)==.5);
+        assert(ubvFuseScore(.04,YES,.05,101.02,101)==.5);
+        assert(ubvStrongFemaleCrop(.01,.02,0,.30));
+        assert(ubvStrongFemaleCrop(.065,.05,0,.30));
+        assert(!ubvStrongFemaleCrop(.08,.05,0,.30));
+        assert(!ubvStrongFemaleCrop(.02,.20,0,.30));
+        assert(!ubvStrongFemaleCrop(.02,.02,.60,.30));
+        assert(!ubvStrongFemaleCrop(.02,.02,0,.10));
+        assert(fabs(ubvFuseScore(.50,NO,.90,100,101)-.50)<1e-9);
+        personRefCount=personRefNext=0;
+        personRefRemember(&sp,-1,YES,100);
+        UBPersonRef *mem=personRefBest(&sp,110,NULL);
+        assert(mem && mem->label==-1 && mem->voice);
+        assert(personRefBest(&sp,131,NULL)==NULL);
         printf(" errors=%d\n",errors);
         return errors!=0;
     }
