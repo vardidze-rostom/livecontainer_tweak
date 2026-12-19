@@ -12,6 +12,16 @@ static CIImage *fixture(NSString *file, int offset) {
 }
 int main(void) {
     @autoreleasepool {
+        // Mirrored edge entries, merged detections, and a departing hand.
+        CGRect neighbour=CGRectMake(.12,.49,.15,.13);
+        assert(separateEdge(CGRectMake(.56,.28,.44,.55),neighbour));
+        assert(separateEdge(CGRectMake(0,.28,.44,.55),CGRectMake(.73,.49,.15,.13)));
+        assert(!separateEdge(CGRectMake(.24,.28,.72,.55),neighbour));
+        assert(!separateEdge(CGRectMake(.81,.37,.19,.15),neighbour));
+        assert(!separateEdge(CGRectZero,neighbour));
+        assert(shoulderFaceAgreement(.88,.21,.73,.12));
+        assert(!shoulderFaceAgreement(.94,.78,.20,.10));
+        assert(!shoulderFaceAgreement(.88,.21,.73,.70));
         UBVote v = UBObserve((UBVote){0},.02,1);
         assert(!v.confirmed);
         v = UBObserve(v,.05,1);
@@ -415,6 +425,17 @@ int main(void) {
         assert(ubvFuseScore(.04,YES,.35,100,101)==.5);
         assert(ubvFuseScore(.04,YES,.49,100,101)==.5);
         assert(ubvFuseScore(.04,YES,.05,101.02,101)==.5);
+        assert(closeFemaleMatch(.886,.658,.206,.017));
+        assert(closeFemaleMatch(.803,.983,.588,.077));
+        assert(!closeFemaleMatch(.676,.239,.118,.112));
+        assert(!closeFemaleMatch(.993,.99,.9,.8));
+        assert(!closeFemaleMatch(.99,NAN,.01,.01));
+        assert(ubvFairFemaleMatch(.999,.164,.07,.51));
+        assert(ubvFairFemaleMatch(.999,.001,.01,.09));
+        assert(!ubvFairFemaleMatch(.999,.55,.07,.51));
+        assert(!ubvFairFemaleMatch(.80,.01,.07,.51));
+        assert(!ubvFairFemaleMatch(.99,.01,.50,.51));
+        assert(!ubvFairFemaleMatch(.99,.01,.07,.05));
         assert(ubvStrongFemaleCrop(.01,.02,0,.30));
         assert(ubvStrongFemaleCrop(.065,.05,0,.30));
         assert(!ubvStrongFemaleCrop(.08,.05,0,.30));
