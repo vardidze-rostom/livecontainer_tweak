@@ -68,6 +68,8 @@ typedef struct { float v[256]; } UBFacePatch;
 @property int memoryLabel;
 @property BOOL memoryVoice;
 @property double memoryAt, personAt;
+@property int strongFemaleRun;
+@property double strongFemaleAt;
 @property(nonatomic,strong) NSData *reference;
 @property CGRect anchor, measuredBody;
 @end
@@ -572,6 +574,9 @@ static void personRefRemember(const UBFacePatch *patch,int label,BOOL voice,doub
     UBPersonRef *r=&personRefs[personRefNext++ % MaxPersonRefs];
     r->patch=*patch; r->label=label; r->voice=voice?1:0; r->at=now;
     if (personRefCount<MaxPersonRefs) personRefCount++;
+}
+static inline BOOL ubvStrongFemaleCrop(double original,double consensus,double roll,double width) {
+    return original<=.06 && consensus<=.10 && fabs(roll)<=.35 && width>=.12;
 }
 static double ubvFuseScore(double score,BOOL hasVoice,double voiceFemale,double voiceAt,double now) {
     if (!hasVoice || !isfinite(voiceFemale) || voiceAt<=0 || now<voiceAt-.25 || now-voiceAt>15.0) return score;
@@ -1874,6 +1879,8 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                 t.supported = dropFair ? 0 : best.supported;
                 t.altFemale = (!dropFair && sameLook) ? best.altFemale : NO;
                 t.altRun = (!dropFair && sameLook) ? best.altRun : 0;
+                t.strongFemaleRun = dropFair ? 0 : best.strongFemaleRun;
+                t.strongFemaleAt = dropFair ? 0 : best.strongFemaleAt;
                 t.fairRun = dropFair ? 0 : best.fairRun;
                 t.child = best.child;
                 t.childFirm = best.childFirm;
@@ -2105,6 +2112,15 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                 double originalFace=.5;
                 double score=face ? faceScoreConsensusWithOriginal(image,anchor,t.roll,&originalFace) : bodyScore(image,anchor,resnet);
                 double primaryScore=score;
+                BOOL strongVisualFemale=NO;
+                if (face && o.mode==Women) {
+                    BOOL strongCrop=ubvStrongFemaleCrop(originalFace,score,t.roll,anchor.size.width);
+                    if (strongCrop) {
+                        if (t.strongFemaleRun<2) t.strongFemaleRun++;
+                        if (t.strongFemaleRun>=2) t.strongFemaleAt=now;
+                    } else t.strongFemaleRun=0;
+                    strongVisualFemale=t.strongFemaleAt>0 && now-t.strongFemaleAt<=1.0;
+                }
                 BOOL narrowBody=relativeHeight>.32 && ratio<.65;
                 BOOL weakBody=weakFace && relativeHeight>.18 && ratio<.80;
                 BOOL smallFaceBody=face && ratio<1.0;
@@ -2331,7 +2347,8 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                 if (!still && !face && isfinite(testBodyScore)) score=testBodyScore;
 #endif
                 if (uncertainBody) score=.5;
-                if ((face || tracks.count==1) && !still && !browser && (o.mode==Women || o.mode==Men) && t.hasVoice) {
+                if ((face || tracks.count==1) && !still && !browser && (o.mode==Women || o.mode==Men) &&
+                    t.hasVoice && !(strongVisualFemale && t.voiceFemale<.5)) {
                     score=ubvFuseScore(score,YES,t.voiceFemale,t.voiceAt,now);
                     primaryScore=ubvFuseScore(primaryScore,YES,t.voiceFemale,t.voiceAt,now);
                 }
@@ -2427,7 +2444,7 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                     now-t.supported<(change<19 && sceneChange<15 ? 2.0 : 1.1) && fabs(score-.5)<.30 && change<38)
                     result.confirmed=vote.confirmed;
                 if (still) result.confirmed=result.candidate;
-                if (maleVoice && result.confirmed==-1 && score<=.5) result=(UBVote){0};
+                if (maleVoice && !strongVisualFemale && result.confirmed==-1 && score<=.5) result=(UBVote){0};
                 if (altFemale && !maleVoice) {
                     result=(UBVote){.confirmed=-1,.candidate=-1,.count=2,.doubts=0};
                     t.supported=now;
@@ -2437,7 +2454,7 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                     t.supported=now;
                 }
                 if (memoryAllowed && t.memoryVoice && t.memoryLabel &&
-                    !(maleVoice && t.memoryLabel==-1) &&
+                    !(maleVoice && !strongVisualFemale && t.memoryLabel==-1) &&
                     result.confirmed!=t.memoryLabel) {
                     result=(UBVote){.confirmed=t.memoryLabel,.candidate=t.memoryLabel,.count=2,.doubts=0};
                     t.supported=now;

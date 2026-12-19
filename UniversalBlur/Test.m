@@ -415,6 +415,11 @@ int main(void) {
         assert(ubvFuseScore(.04,YES,.35,100,101)==.5);
         assert(ubvFuseScore(.04,YES,.49,100,101)==.5);
         assert(ubvFuseScore(.04,YES,.05,101.02,101)==.5);
+        assert(ubvStrongFemaleCrop(.01,.02,0,.30));
+        assert(!ubvStrongFemaleCrop(.08,.05,0,.30));
+        assert(!ubvStrongFemaleCrop(.02,.20,0,.30));
+        assert(!ubvStrongFemaleCrop(.02,.02,.60,.30));
+        assert(!ubvStrongFemaleCrop(.02,.02,0,.10));
         assert(fabs(ubvFuseScore(.50,NO,.90,100,101)-.50)<1e-9);
         personRefCount=personRefNext=0;
         personRefRemember(&sp,-1,YES,100);
