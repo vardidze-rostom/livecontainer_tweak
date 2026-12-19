@@ -406,6 +406,18 @@ int main(void) {
                 }
             }
         }
+        // Voice fusion and person-memory helpers.
+        UBFacePatch sp;
+        for (int i=0;i<256;i++) sp.v[i]=1.0f;
+        assert(ubvFuseScore(.45,YES,.90,100,101)<.30);
+        assert(ubvFuseScore(.95,YES,.90,100,101)>.70);
+        assert(ubvFuseScore(.04,YES,.05,100,101)>.20);
+        assert(fabs(ubvFuseScore(.50,NO,.90,100,101)-.50)<1e-9);
+        personRefCount=personRefNext=0;
+        personRefRemember(&sp,-1,YES,100);
+        UBPersonRef *mem=personRefBest(&sp,110,NULL);
+        assert(mem && mem->label==-1 && mem->voice);
+        assert(personRefBest(&sp,131,NULL)==NULL);
         printf(" errors=%d\n",errors);
         return errors!=0;
     }

@@ -7,3 +7,7 @@ FairFace age/gender/race classifier, converted to Core ML.
 Karkkainen, K., & Joo, J. (2021). FairFace: Face Attribute Dataset for Balanced
 Race, Gender, and Age for Bias Measurement and Mitigation. WACV 2021.
 Source ONNX weights: https://huggingface.co/garavv/fairface-onnx
+
+Voice gender classifier (MIT License), converted to embedded inference weights.
+Source ONNX weights: https://huggingface.co/syntropicsignal-ai/gender-voice-classifier
+gender-voice-classifier-200k, Bi-LSTM on 40 MFCC coefficients.
