@@ -22,12 +22,16 @@ if [[ ! -d BodyResNet.mlpackage || ! -d Body.mlpackage || ! -d Face.mlpackage ||
 fi
 for m in Face Body BodyResNet Child; do xcrun coremlcompiler compile "$m.mlpackage" "$pkg/UBModels"; done
 )
+[[ -s build/ub/voice_gender.onnx ]] || curl -fSL "https://huggingface.co/syntropicsignal-ai/gender-voice-classifier/resolve/main/gender_classifier_200k.onnx" -o build/ub/voice_gender.onnx
+echo "e98f8bc6d7960a8a2169368fe4533636903e712790e96dbff81b679ede5de252  build/ub/voice_gender.onnx" | shasum -a 256 -c -
+[[ -x build/ub/env/bin/python ]] || { python3.12 -m venv build/ub/env && build/ub/env/bin/pip install onnx==1.23.2 numpy==2.5.5; }
+build/ub/env/bin/python "$src/convert_voice.py" build/ub/voice_gender.onnx "$out/VoiceModel.h"
 cp UniversalBlur/OpenVINO-LICENSE UniversalBlur/NOTICE LICENSE "$pkg/UBModels/"
 xxd -i UniversalBlur/Media.js > "$out/Media.h"
 xcrun --sdk iphoneos clang -I"$out" -arch arm64 -miphoneos-version-min=17.4 -dynamiclib -fobjc-arc -O2 -Wall \
-  -install_name @rpath/UniversalBlur.dylib UniversalBlur/Blur.m -o "$pkg/UniversalBlur.dylib" \
+  -install_name @rpath/UniversalBlur.dylib UniversalBlur/Blur.m UniversalBlur/Voice.m -o "$pkg/UniversalBlur.dylib" \
   -framework AVKit -framework WebKit -framework UIKit -framework Foundation -framework QuartzCore -framework AVFoundation -framework CoreMedia \
-  -framework CoreVideo -framework CoreImage -framework Vision -framework CoreML -framework CoreGraphics
+  -framework CoreVideo -framework CoreImage -framework Vision -framework CoreML -framework CoreGraphics -framework AudioToolbox
 codesign -f -s - "$pkg/UniversalBlur.dylib"
 (cd "$out" && zip -Xqr UniversalBlur.zip UniversalBlur)
 mv "$out/UniversalBlur.zip" dist/

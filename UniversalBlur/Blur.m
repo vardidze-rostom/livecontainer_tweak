@@ -10,6 +10,7 @@
 #import <CoreImage/CoreImage.h>
 #import <WebKit/WebKit.h>
 #import "Stability.h"
+#import "Voice.h"
 #import <dlfcn.h>
 #import <stdatomic.h>
 #import <os/signpost.h>
@@ -62,6 +63,11 @@ typedef struct { float v[256]; } UBFacePatch;
 @property double refAt;
 @property BOOL fairHasGender;
 @property double fairFemale;
+@property BOOL hasVoice;
+@property double voiceFemale, voiceAt;
+@property int memoryLabel;
+@property BOOL memoryVoice;
+@property double memoryAt, personAt;
 @property(nonatomic,strong) NSData *reference;
 @property CGRect anchor, measuredBody;
 @end
@@ -523,6 +529,62 @@ static double facePatchSimilarity(const UBFacePatch *a, const UBFacePatch *b) {
     double dot=0;
     for (int i=0;i<256;i++) dot+=a->v[i]*b->v[i];
     return dot/256.;
+}
+// Recent face patches remember the gender of each person across cuts.
+enum { MaxPersonRefs=64 };
+static const double PersonMemorySeconds=30.0;
+typedef struct { UBFacePatch patch; int label, voice; double at; } UBPersonRef;
+static UBPersonRef personRefs[MaxPersonRefs];
+static int personRefCount, personRefNext;
+static unsigned personRefEpoch;
+static BOOL personRefReady;
+static UBPersonRef *personRefBest(const UBFacePatch *patch,double now,double *similarity) {
+    UBPersonRef *best=NULL;
+    double bestScore=0, bestRank=0, bestAt=0;
+    for (int i=0;i<personRefCount;i++) {
+        UBPersonRef *r=&personRefs[i];
+        if (now-r->at>PersonMemorySeconds || r->at>now+1.0) continue;
+        double s=facePatchSimilarity(patch,&r->patch);
+        double rank=s+(r->voice?.02:0.0);
+        if (s>=.90 && (rank>bestRank || (rank==bestRank && r->at>bestAt))) {
+            best=r; bestScore=s; bestRank=rank; bestAt=r->at;
+        }
+    }
+    if (similarity) *similarity=bestScore;
+    return best;
+}
+static void personRefRemember(const UBFacePatch *patch,int label,BOOL voice,double now) {
+    UBPersonRef *same=NULL;
+    double bestScore=0;
+    for (int i=0;i<personRefCount;i++) {
+        UBPersonRef *r=&personRefs[i];
+        if (now-r->at>PersonMemorySeconds || r->at>now+1.0) continue;
+        double s=facePatchSimilarity(patch,&r->patch);
+        if (s>bestScore) { bestScore=s; same=r; }
+    }
+    if (same && bestScore>=.95) {
+        if (same->label!=label && same->voice && !voice) return;
+        BOOL sameLabel=same->label==label;
+        same->voice=(voice || (sameLabel && same->voice))?1:0;
+        same->label=label; same->at=now;
+        return;
+    }
+    UBPersonRef *r=&personRefs[personRefNext++ % MaxPersonRefs];
+    r->patch=*patch; r->label=label; r->voice=voice?1:0; r->at=now;
+    if (personRefCount<MaxPersonRefs) personRefCount++;
+}
+static double ubvFuseScore(double score,BOOL hasVoice,double voiceFemale,double voiceAt,double now) {
+    if (!hasVoice || !isfinite(voiceFemale) || voiceAt<=0 || now<voiceAt || now-voiceAt>15.0) return score;
+    double img=score-.5;
+    double v=(1.0-voiceFemale)-.5;
+    if (fabs(v)<.04) return score;
+    BOOL conflict=(img>.03 && v<-.03) || (img<-.03 && v>.03);
+    BOOL agree=(img>.03 && v>.03) || (img<-.03 && v<-.03);
+    double weight=agree?.65:(conflict?.45:.20);
+    double fused=.5+img+v*weight;
+    if (fused<.01) fused=.01;
+    if (fused>.99) fused=.99;
+    return fused;
 }
 // Visible video band in top-left normalized coordinates. White margins
 // baked into a vertical canvas must not be blurred.
@@ -1080,12 +1142,20 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
         if (!faceRefReady || epoch!=faceRefEpoch) {
             faceRefReady=YES; faceRefEpoch=epoch; faceRefCount=0; faceRefNext=0;
         }
+        if (!personRefReady || epoch!=personRefEpoch) {
+            personRefReady=YES; personRefEpoch=epoch; personRefCount=0; personRefNext=0;
+        }
     }
     static CIImage *priorImage;
     static CIImage *lastFrameImage;
     static CGFloat lastFrameScale;
     static UBGrid prior;
     static double priorSceneChange;
+#if TARGET_OS_OSX
+    BOOL memoryAllowed=!isfinite(testScore);
+#else
+    BOOL memoryAllowed=YES;
+#endif
     UBGrid grid = {0};
     CIImage *tiny = [image imageByApplyingTransform:CGAffineTransformMakeScale(24/image.extent.size.width,24/image.extent.size.height)];
     [ci render:tiny toBitmap:&grid rowBytes:96 bounds:CGRectMake(0,0,24,24) format:kCIFormatRGBA8 colorSpace:nil];
@@ -1469,6 +1539,16 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
         else if (sceneLabel!=old.vote.confirmed) sceneMixed=YES;
         [sceneEstablished addObject:old];
     }
+    UBTrack *voiceOwner=nil;
+    CGFloat voiceArea=0, secondFaceArea=0;
+    for (UBTrack *tt in tracks) {
+        if (CGRectIsEmpty(tt.face)) continue;
+        CGFloat area=tt.face.size.width*tt.face.size.height;
+        if (area>voiceArea) {
+            secondFaceArea=voiceArea; voiceArea=area; voiceOwner=tt;
+        } else if (area>secondFaceArea) secondFaceArea=area;
+    }
+    BOOL voiceOwnerDominant=voiceOwner && (secondFaceArea==0 || voiceArea>=secondFaceArea*2.0);
     for (UBTrack *t in tracks) {
         BOOL face = !CGRectIsEmpty(t.face);
         if (!CGRectEqualToRect(t.box,t.face)) {
@@ -1804,6 +1884,50 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                 t.altChecked = best.altChecked;
                 t.fairHasGender = best.fairHasGender;
                 t.fairFemale = best.fairFemale;
+                t.personAt = best.personAt;
+                if (!dropFair && sameLook) {
+                    t.hasVoice = best.hasVoice;
+                    t.voiceFemale = best.voiceFemale;
+                    t.voiceAt = best.voiceAt;
+                    t.memoryLabel = best.memoryLabel;
+                    t.memoryVoice = best.memoryVoice;
+                    t.memoryAt = best.memoryAt;
+                } else {
+                    t.hasVoice = NO;
+                    t.voiceFemale = 0;
+                    t.voiceAt = 0;
+                    t.memoryLabel = 0;
+                    t.memoryVoice = NO;
+                    t.memoryAt = 0;
+                }
+            }
+            if (memoryAllowed && !still && !browser && face && (o.mode==Women || o.mode==Men) &&
+                t.hasPatch && anchor.size.width>=.18 && anchor.size.height>=.10 &&
+                fabs(t.yaw)<=.80 && !t.vote.confirmed) {
+                double similarity=0;
+                UBFacePatch memPatch=t.patch;
+                UBPersonRef *mem=personRefBest(&memPatch,now,&similarity);
+                if (mem) {
+                    t.vote=(UBVote){.confirmed=mem->label,.candidate=mem->label,.count=2};
+                    t.supported=now;
+                    t.memoryLabel=mem->label;
+                    t.memoryVoice=mem->voice ? YES : NO;
+                    t.memoryAt=now;
+                    if (mem->voice) {
+                        t.hasVoice=YES;
+                        t.voiceFemale=mem->label==-1 ? .95 : .05;
+                        t.voiceAt=now;
+                    }
+                }
+            }
+            if (face && !still && !browser && (o.mode==Women || o.mode==Men) &&
+                voiceOwnerDominant && t==voiceOwner && anchor.size.width>=.12) {
+                double probFemale=0, updatedAt=0;
+                if (UBVoiceGetState(now,2.0,&probFemale,&updatedAt) && updatedAt>t.voiceAt) {
+                    t.voiceFemale=probFemale;
+                    t.voiceAt=updatedAt;
+                    t.hasVoice=YES;
+                }
             }
             BOOL needFair = face && !still && !browser && o.mode==Women &&
                 (t.childChecked==0 || now-t.childChecked>=.25) &&
@@ -2197,6 +2321,10 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                 if (!still && !face && isfinite(testBodyScore)) score=testBodyScore;
 #endif
                 if (uncertainBody) score=.5;
+                if (face && !still && !browser && (o.mode==Women || o.mode==Men) && t.hasVoice) {
+                    score=ubvFuseScore(score,YES,t.voiceFemale,t.voiceAt,now);
+                    primaryScore=ubvFuseScore(primaryScore,YES,t.voiceFemale,t.voiceAt,now);
+                }
                 UBVote vote = t.vote;
                 if (nearby && (score-.5)*nearby.vote.confirmed>.35) {
                     vote=nearby.vote;
@@ -2230,7 +2358,7 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                     (primaryScore-.5)*vote.confirmed < -.20;
                 if ((cut || change>16) && !(face && weakFace) &&
                     (face || !best || sceneChange>18) &&
-                    resetContrary) vote=(UBVote){0};
+                    resetContrary && !(t.memoryLabel && now-t.memoryAt<1.2)) vote=(UBVote){0};
                 // Small profile faces are the least reliable input. A burst
                 // of such predictions must not flip an established label;
                 // keep the decision ambiguous unless the body agrees.
@@ -2297,9 +2425,30 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                     result=(UBVote){.confirmed=-1,.candidate=-1,.count=2};
                     t.supported=now;
                 }
+                if (memoryAllowed && t.memoryVoice && t.memoryLabel &&
+                    result.confirmed!=t.memoryLabel) {
+                    result=(UBVote){.confirmed=t.memoryLabel,.candidate=t.memoryLabel,.count=2,.doubts=0};
+                    t.supported=now;
+                }
                 t.vote=result;
             }
             }
+        }
+        if (memoryAllowed && !still && !browser && (o.mode==Women || o.mode==Men) && t.vote.confirmed &&
+            !CGRectIsEmpty(t.face) && t.hasPatch && t.face.size.width>=.18 &&
+            t.face.size.height>=.10 && fabs(t.yaw)<=.80 && now-t.personAt>=.5) {
+            BOOL voiceMatch=t.hasVoice && now-t.voiceAt<=3.0 &&
+                !t.altFemale && !t.fairAdultFemale &&
+                ((t.vote.confirmed==-1 && t.voiceFemale>=.75) ||
+                 (t.vote.confirmed==1 && t.voiceFemale<=.25));
+            if (voiceMatch) {
+                UBFacePatch voicePatch=t.patch;
+                personRefRemember(&voicePatch,t.vote.confirmed,YES,now);
+                t.memoryLabel=t.vote.confirmed;
+                t.memoryVoice=YES;
+                t.memoryAt=now;
+            }
+            t.personAt=now;
         }
         if (!still && !browser && (o.mode==Women || o.mode==Men) &&
             t.vote.confirmed==-1 && !CGRectIsEmpty(t.face) && t.hasPatch &&
@@ -2799,6 +2948,7 @@ static void submit(CALayer *layer, CVPixelBufferRef buffer, NSData *jpeg) {
 }
 
 static void resetVideo(void) {
+    UBVoiceRestart();
     discardPrepared();
     generation++; previewMode=Off; due = 0; lastFrame=0;
     if (lastBuffer) { CVPixelBufferRelease(lastBuffer); lastBuffer=NULL; }
@@ -2909,6 +3059,7 @@ static void refresh(void) {
     button.titleLabel.font=[UIFont boldSystemFontOfSize:15];
     button.accessibilityLabel = [@"Фильтры · " stringByAppendingString:names[opt.mode]];
     button.backgroundColor = opt.mode ? [UIColor colorWithRed:.18 green:.32 blue:.76 alpha:.9] : [UIColor colorWithWhite:.1 alpha:.8];
+    UBVoiceSetActive(opt.mode==Women || opt.mode==Men || previewMode==Women || previewMode==Men);
 }
 @interface UBController : NSObject
 + (void)capture:(CADisplayLink *)link;
@@ -3193,6 +3344,7 @@ __attribute__((constructor)) static void start(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         worker = dispatch_queue_create("UniversalBlur.analysis",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0));
         logHandle = os_log_create("UniversalBlur","performance");
+        UBVoiceInstall();
 
         names = @[@"Выкл.",@"Женщин",@"Мужчин",@"Всех",@"Только неопределённых"];
         NSArray *a = [NSUserDefaults.standardUserDefaults arrayForKey:@"UniversalBlur.v1"];
