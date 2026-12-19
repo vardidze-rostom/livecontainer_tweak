@@ -56,7 +56,7 @@ typedef struct { float v[256]; } UBFacePatch;
 @property double checked, seen, since, altChecked, supported, roll, yaw, pitch, conflictSince;
 @property UBVote vote;
 @property int misses;
-@property BOOL fromFace, recovered, altFemale, child, childFirm, fairAdultFemale, fairRescue, visualFemale;
+@property BOOL fromFace, recovered, altFemale, child, childFirm, fairAdultFemale, fairRescue, visualFemale, fairFemaleMatch, closeFemale;
 @property int altRun, fairRun;
 @property double childChecked, childPrev1, childPrev2;
 @property int childChecks;
@@ -69,7 +69,7 @@ typedef struct { float v[256]; } UBFacePatch;
 @property BOOL memoryVoice;
 @property double memoryAt, personAt;
 @property int strongFemaleRun;
-@property double strongFemaleAt;
+@property double strongFemaleAt, closeFemaleAt;
 @property(nonatomic,strong) NSData *reference;
 @property CGRect anchor, measuredBody;
 @end
@@ -173,6 +173,32 @@ static double classify(CIImage *image, CGRect rect, BOOL face) {
     return isfinite(score) ? score : .5;
 }
 
+// At the side of a group, a bent figure can include the neighbour's
+// arms in the lower crop. Require agreement on two of three shoulder crops.
+static BOOL sideUpperFemale(CIImage *image, CGRect box) {
+    if (CGRectGetMidX(box)<.5) {
+        image=[image imageByApplyingOrientation:kCGImagePropertyOrientationUpMirrored];
+        box.origin.x=1-CGRectGetMaxX(box);
+    }
+    CGRect upper=box;
+    upper.size.height*=.44;
+    upper.origin.y=CGRectGetMaxY(box)-upper.size.height;
+    int matches=0, shoulders=0, heads=0;
+    CGRect head=upper;
+    head.size.height=.32*box.size.height;
+    head.origin.y=CGRectGetMaxY(box)-head.size.height;
+    for (int i=0;i<3;i++) {
+        CGRect crop=CGRectInset(upper,i*.06*upper.size.width,0);
+        double value=classify(image,crop,NO);
+        if (value<.33 && predictAttribute(image,crop,2)<.30) matches++;
+        if (matches>=2) return YES;
+        if (value<.42) shoulders++;
+        if (classify(image,CGRectInset(head,i*.06*head.size.width,0),NO)<.26) heads++;
+    }
+    return shoulders==3 && heads>=2;
+
+}
+
 static double bodyScore(CIImage *image, CGRect rect, BOOL resnet) {
     if (resnet) {
         double score=predictAttribute(image,rect,2);
@@ -183,6 +209,14 @@ static double bodyScore(CIImage *image, CGRect rect, BOOL resnet) {
 
 // Rotate around the face centre in pixel space, preserving the original
 // extent. The classifier expects an upright crop with little background.
+static CIImage *alignedFace(CIImage *image, CGRect face, double roll) {
+    CGFloat x=CGRectGetMidX(face)*image.extent.size.width;
+    CGFloat y=CGRectGetMidY(face)*image.extent.size.height;
+    CGAffineTransform tr=CGAffineTransformMakeTranslation(x,y);
+    tr=CGAffineTransformRotate(tr,-roll);
+    tr=CGAffineTransformTranslate(tr,-x,-y);
+    return [[[image imageByClampingToExtent] imageByApplyingTransform:tr] imageByCroppingToRect:image.extent];
+}
 static double faceScoreCompute(CIImage *image, CGRect face, double roll) {
     if (fabs(roll)<.12) {
         double base=classify(image,face,YES);
@@ -197,12 +231,7 @@ static double faceScoreCompute(CIImage *image, CGRect face, double roll) {
         if ((first-.5)*(second-.5)>0 && fabs(second-.5)>.46) return (first+second)*.5;
         return base;
     }
-    CGFloat x=CGRectGetMidX(face)*image.extent.size.width;
-    CGFloat y=CGRectGetMidY(face)*image.extent.size.height;
-    CGAffineTransform tr=CGAffineTransformMakeTranslation(x,y);
-    tr=CGAffineTransformRotate(tr,-roll);
-    tr=CGAffineTransformTranslate(tr,-x,-y);
-    CIImage *upright=[[[image imageByClampingToExtent] imageByApplyingTransform:tr] imageByCroppingToRect:image.extent];
+    CIImage *upright=alignedFace(image,face,roll);
     double score=classify(upright,face,YES);
     if (fabs(score-.5)>=.30) return score;
     CGRect inner=CGRectInset(face,.06*face.size.width,.06*face.size.height);
@@ -575,6 +604,24 @@ static void personRefRemember(const UBFacePatch *patch,int label,BOOL voice,doub
     r->patch=*patch; r->label=label; r->voice=voice?1:0; r->at=now;
     if (personRefCount<MaxPersonRefs) personRefCount++;
 }
+// The 10–19 bin overlaps young adults. Keep the 0–9 evidence intact.
+static inline BOOL ubvFairFemaleMatch(double female, double young, double roll, double width) {
+    return female>=.95 && young<.20 && fabs(roll)<=.35 && width>=.08;
+}
+// A profile can fool the frontal classifier. Require agreement across
+// two crops before overriding a contrary vote for a large face.
+// A high teen score alone is not evidence for the small-child exclusion.
+// Require independent agreement before discounting that age bin.
+static BOOL shoulderFaceAgreement(double female, double young, double teen, double face) {
+    return female>=.78 && young<.30 && teen>=.50 && face<.22;
+}
+
+static BOOL closeFemaleMatch(double female, double aligned, double age, double alignedAge) {
+    if (!isfinite(female) || !isfinite(aligned) || !isfinite(age) || !isfinite(alignedAge)) return NO;
+    return (female>=.72 && aligned>=.52 && MAX(female,aligned)>=.80 &&
+            MIN(age,alignedAge)<.25 && alignedAge<.60) ||
+           (female>=.95 && aligned>=.93 && alignedAge<.55);
+}
 static inline BOOL ubvStrongFemaleCrop(double original,double consensus,double roll,double width) {
     return original<=.07 && consensus<=.10 && fabs(roll)<=.35 && width>=.12;
 }
@@ -631,6 +678,18 @@ static NSMutableArray *regions(NSArray *valid,Options o,double now) {
             }
         }
         if (duplicateOpposite) continue;
+        // A group box spanning both confirmed people would hide both.
+        if (!o.faces && CGRectIsEmpty(t.face) && t.box.size.width>.85 &&
+            (o.mode==Women || o.mode==Men)) {
+            BOOL opposite=NO, same=NO;
+            for (UBTrack *part in valid) {
+                if (part==t || !part.vote.confirmed || part.box.size.width>.75 ||
+                    !CGRectContainsPoint(t.box,CGPointMake(CGRectGetMidX(part.box),CGRectGetMidY(part.box)))) continue;
+                if (part.vote.confirmed==t.vote.confirmed) same=YES;
+                else opposite=YES;
+            }
+            if (opposite && (same || (o.mode==Women && t.box.size.width>.94))) continue;
+        }
         // The body detector also returns partial boxes of the same person.
         // A small faceless box almost entirely inside a larger confirmed
         // box of the other class is a duplicate, not a second person.
@@ -854,6 +913,35 @@ static void addDistantBodies(CIImage *image, NSMutableArray<UBTrack *> *tracks) 
             if (tracks.count>=16) return;
         }
     }
+}
+
+static BOOL separateEdge(CGRect b, CGRect face) {
+    BOOL right=CGRectGetMidX(face)<.5;
+    return b.size.width>=.10 && b.size.width<=.72 && b.size.height>=.21 && b.size.height<=.92 &&
+        (right ? CGRectGetMaxX(b)>=.91 : b.origin.x<=.09) &&
+        !CGRectIntersectsRect(b,face) && CGRectGetMaxY(b)>=CGRectGetMaxY(face)+.04;
+}
+
+// Look beyond the neighbouring face. A full-frame silhouette can join two
+// people when their hands touch, while the outer crop isolates the entrant.
+static CGRect outerFigure(CIImage *small, CGRect face) {
+    BOOL right=CGRectGetMidX(face)<.5;
+    CGFloat gap=MIN(.12,.5*face.size.width);
+    CGFloat split=right ? CGRectGetMaxX(face)+gap : face.origin.x-gap;
+    CGFloat start=right ? split : 0, width=right ? 1-split : split;
+    if (width<.26) return CGRectZero;
+    CGRect crop=VNImageRectForNormalizedRect(CGRectMake(start,0,width,1),small.extent.size.width,small.extent.size.height);
+    CIImage *part=[[small imageByCroppingToRect:crop] imageByApplyingTransform:CGAffineTransformMakeTranslation(-crop.origin.x,0)];
+    CGRect best=CGRectZero;
+    for (NSValue *value in figureRegions(part)) {
+        CGRect b;
+        [value getValue:&b size:sizeof(b)];
+        b.origin.x=start+width*b.origin.x;
+        b.size.width*=width;
+        if (!separateEdge(b,face)) continue;
+        if (b.size.height>best.size.height) best=b;
+    }
+    return best;
 }
 
 // A full frame can merge several distant people into one component.
@@ -1120,6 +1208,32 @@ static NSArray<VNFaceObservation *> *mirroredFaces(CIImage *image) {
 }
 static BOOL holdMask;
 static CGRect lastMask;
+// A large tilted face may be invisible to the upright detector, especially
+// after seeking directly into a shot. Undo the rotation for the box centre
+// only: Vision boxes are already sized in the upright face coordinate system.
+static void findTiltedFace(CIImage *image, NSMutableArray<VNFaceObservation *> *found, double tilt) {
+    CGSize s=image.extent.size;
+    CGAffineTransform tr=CGAffineTransformMakeTranslation(s.width/2,s.height/2);
+    tr=CGAffineTransformTranslate(CGAffineTransformRotate(tr,-tilt),-s.width/2,-s.height/2);
+    CIImage *level=[[[image imageByClampingToExtent] imageByApplyingTransform:tr]
+        imageByCroppingToRect:image.extent];
+    VNDetectFaceRectanglesRequest *request=[VNDetectFaceRectanglesRequest new];
+    [[[VNImageRequestHandler alloc] initWithCIImage:level options:@{}] performRequests:@[request] error:nil];
+    for (VNFaceObservation *f in request.results) {
+        CGRect r=f.boundingBox;
+        if (r.size.width<.18 || r.size.width>.55 || fabs(f.roll.doubleValue)>.58) continue;
+        CGPoint c=CGPointMake(CGRectGetMidX(r)*s.width,CGRectGetMidY(r)*s.height);
+        c=CGPointApplyAffineTransform(c,CGAffineTransformInvert(tr));
+        r.origin=CGPointMake(c.x/s.width-r.size.width/2,c.y/s.height-r.size.height/2);
+        if (!CGRectContainsRect(CGRectMake(0,0,1,1),r)) continue;
+        BOOL duplicate=NO;
+        for (VNFaceObservation *other in found)
+            if (overlap(r,other.boundingBox)>.18) { duplicate=YES; break; }
+        if (!duplicate) [found addObject:[VNFaceObservation faceObservationWithRequestRevision:request.revision
+            boundingBox:r roll:@(f.roll.doubleValue+tilt) yaw:f.yaw pitch:f.pitch]];
+    }
+}
+
 static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot, BOOL still, BOOL browser) {
     if (!still) needsConfirmation=NO;
     clearAnalysisCaches();
@@ -1370,6 +1484,32 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
             UBTrack *t = [UBTrack new]; t.box = h.boundingBox; [tracks addObject:t];
         }
         found=faces.results.mutableCopy ?: [NSMutableArray new];
+        // Backlit profiles can disappear while a brighter neighbour remains.
+        // Keep the original boxes and add only distinct, large faces.
+        if (!still && !browser && !hot && darkFraction>.50 && found.count<2 &&
+            (o.mode==Women || o.mode==Men) && memoryAllowed) {
+            CIImage *lifted=[small imageByApplyingFilter:@"CIGammaAdjust"
+                withInputParameters:@{@"inputPower":@.55}];
+            VNDetectFaceRectanglesRequest *extra=[VNDetectFaceRectanglesRequest new];
+            [[[VNImageRequestHandler alloc] initWithCIImage:lifted options:@{}]
+                performRequests:@[extra] error:nil];
+            for (VNFaceObservation *f in extra.results) {
+                if (f.boundingBox.size.width<.16) continue;
+                BOOL duplicate=NO;
+                for (VNFaceObservation *old in found)
+                    if (overlap(old.boundingBox,f.boundingBox)>.18) { duplicate=YES; break; }
+                if (!duplicate) [found addObject:f];
+            }
+        }
+        static double nextTilt;
+        static unsigned tiltPass;
+        if (!still && !browser && !hot && memoryAllowed && darkFraction>.52 &&
+            (o.mode==Women || o.mode==Men) && found.count<2 &&
+            (!found.count || CGRectGetMidX(found.firstObject.boundingBox)<.23 ||
+             CGRectGetMidX(found.firstObject.boundingBox)>.77) && (cut || now>=nextTilt)) {
+            nextTilt=now+(slowRescue ? .40 : .16);
+            findTiltedFace(small,found,(tiltPass++ % 2) ? -.78 : .78);
+        }
         if (!found.count && o.mode==Women && !still && !browser && !hot) {
             BOOL closeup=NO;
             for (UBTrack *t in tracks)
@@ -1881,6 +2021,12 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                 t.altRun = (!dropFair && sameLook) ? best.altRun : 0;
                 t.strongFemaleRun = dropFair ? 0 : best.strongFemaleRun;
                 t.strongFemaleAt = dropFair ? 0 : best.strongFemaleAt;
+                if (face && !dropFair && !cut && best.closeFemale && now-best.closeFemaleAt<.85 &&
+                    overlap(best.face,anchor)>.25 && rawSceneChange<20) {
+                    t.closeFemaleAt=best.closeFemaleAt;
+                    t.closeFemale=YES;
+                }
+                t.fairFemaleMatch = !dropFair && sameLook && best.fairFemaleMatch;
                 t.visualFemale = dropFair ? NO : best.visualFemale;
                 t.fairRun = dropFair ? 0 : best.fairRun;
                 t.child = best.child;
@@ -1944,13 +2090,66 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                 t.altFemale=NO; t.altRun=0;
                 t.fairAdultFemale=NO; t.fairRescue=NO;
             }
-            BOOL needFair = face && !still && !browser && o.mode==Women &&
+            BOOL closeFace=face && anchor.size.width>=.18 && fabs(t.roll)<1.40 &&
+                (fabs(t.yaw)>.78 || fabs(t.roll)>.21 || (tracks.count>1 && fabs(t.yaw)>.40));
+            BOOL sideFace=!o.faces && !hot && anchor.size.width>=.09 && anchor.size.width<=.35 &&
+                fabs(CGRectGetMidX(anchor)-.5)>=.13;
+            BOOL needFair = face && !still && !browser && (o.mode==Women || (o.mode==Men && (closeFace || sideFace))) &&
                 (t.childChecked==0 || now-t.childChecked>=.25) &&
-                (t.vote.confirmed!=1 || (altLow && !t.fairHasGender));
+                (closeFace || t.vote.confirmed!=1 || ((sideFace || altLow) && !t.fairHasGender));
             if (needFair) {
                 double teen=0, female=NAN, flippedFemale=NAN, flippedTeen=0;
-                double rawP=fairFace(image,anchor,1.2,NO,&teen,&female);
-                if (isfinite(rawP)) {
+                // Include hair and shoulders when the face is tiny or fills the screen.
+                BOOL soloBody=!o.faces && tracks.count==1 && t.box.size.height>=.36;
+                BOOL wideCrop=soloBody && anchor.size.width<.10;
+                double rawP=fairFace(image,anchor,wideCrop ? 1.65 : 1.2,NO,&teen,&female);
+                if (o.mode==Men && isfinite(female)) {
+                    t.fairHasGender=YES;
+                    t.fairFemale=female;
+                }
+                if (female<.30 || !closeFace) t.closeFemale=NO;
+                if (closeFace && female>=.72 && memoryAllowed) {
+                    double second=NAN, secondTeen=0;
+                    CIImage *level=alignedFace(image,anchor,t.roll);
+                    double age=fairFace(level,anchor,1.45,NO,&secondTeen,&second);
+                    BOOL agrees=closeFemaleMatch(female,second,rawP,age);
+                    if (!agrees && darkFraction>.50 && !hot && female>=.80) {
+                        CIImage *lit=[image imageByApplyingFilter:@"CIGammaAdjust"
+                            withInputParameters:@{@"inputPower":@.55}];
+                        double bright=NAN, brightTeen=0;
+                        double brightAge=fairFace(lit,anchor,1.2,NO,&brightTeen,&bright);
+                        agrees=bright>=.90 && MIN(rawP,brightAge)<.40 && brightAge<.60;
+                        if (agrees && brightAge<age) {
+                            age=brightAge; secondTeen=brightTeen; second=bright;
+                        }
+                    }
+                    if (agrees) {
+                        t.closeFemale=YES;
+                        t.closeFemaleAt=now;
+                    }
+                    if (t.closeFemale && second>=.52 && age<rawP) { rawP=age; teen=secondTeen; }
+                }
+                // Wide profile crops can include a second face. Check a tighter
+                // crop and require supporting evidence from the visible torso.
+                if (closeFace && memoryAllowed && !t.closeFemale && !hot && darkFraction>.55 &&
+                    fabs(t.yaw)>.55 && female>=.32 && rawP-teen<.30) {
+                    double tight=NAN, youngTeen=0;
+                    double age=fairFace(image,anchor,1.05,NO,&youngTeen,&tight);
+                    if (tight>=.48 && age-youngTeen<.20 && (tight>=.80 ||
+                        bodyScore(image,portraitRegion(anchor,tracks),YES)<.32)) {
+                        t.closeFemale=YES; t.closeFemaleAt=now;
+                        rawP=age-youngTeen; teen=0;
+                    }
+                }
+                if (!o.faces && anchor.size.width>=.30 && rawP>=.70 && female>=.95 &&
+                    fabs(t.roll)<=.35 && rawP-teen>=.20) {
+                    double wideTeen=0, wideFemale=NAN;
+                    double wide=fairFace(image,anchor,1.65,NO,&wideTeen,&wideFemale);
+                    if (wide<.55 && wideFemale>=.95) {
+                        rawP=wide; teen=wideTeen; female=wideFemale;
+                    }
+                }
+                if (o.mode==Women && isfinite(rawP)) {
                     if (isfinite(female)) { t.fairFemale=female; t.fairHasGender=YES; }
                     BOOL upsideDown=fabs(t.roll)>1.5;
                     BOOL upright=fabs(t.roll)<=.35;
@@ -1966,6 +2165,12 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                         teen=flippedTeen;
                     }
                     double p=childP;
+                    t.fairFemaleMatch=ubvFairFemaleMatch(female,rawP-teen,t.roll,anchor.size.width);
+                    if (t.fairFemaleMatch || (female>=.98 && anchor.size.width>=.22 &&
+                        fabs(t.roll)<.5 && rawP-teen<.60)) p=rawP-teen;
+                    if (sideFace && memoryAllowed && !upsideDown && p>=.70 && female>=.78 &&
+                        shoulderFaceAgreement(female,rawP-teen,teen,faceScore(image,anchor,t.roll)))
+                        p=rawP-teen;
                     t.fairAdultFemale = NO;
 #if TARGET_OS_OSX
                     BOOL synthetic=isfinite(testScore);
@@ -2062,6 +2267,10 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                 }
                 t.childChecked=now;
             }
+            if (face && t.closeFemale && !t.child) {
+                t.vote=(UBVote){.confirmed=-1,.candidate=-1,.count=2};
+                t.supported=now;
+            }
             if (best && (followEdge || followContinuity ||
                 (followTorso && (!face || now-best.checked<.38)))) t.fromFace=YES;
             // Prefer a confirmed face while the same body is continuously
@@ -2137,8 +2346,8 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
 #if TARGET_OS_OSX
                 t.strongFemaleRun=0; t.strongFemaleAt=0; strongVisualFemale=NO;
 #endif
-                BOOL reliableFemale=o.mode==Women &&
-                    (strongVisualFemale || (t.visualFemale && !t.child));
+                BOOL reliableFemale=(face && t.closeFemale && !t.child) ||
+                    (o.mode==Women && (strongVisualFemale || (t.visualFemale && !t.child)));
                 BOOL narrowBody=relativeHeight>.32 && ratio<.65;
                 BOOL weakBody=weakFace && relativeHeight>.18 && ratio<.80;
                 BOOL smallFaceBody=face && ratio<1.0;
@@ -2364,7 +2573,15 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                 if (!still && face && isfinite(testScore)) { score=testScore; primaryScore=testScore; }
                 if (!still && !face && isfinite(testBodyScore)) score=testBodyScore;
 #endif
+                // On a distant full figure a tilted face can be only a few pixels wide.
+                if (o.mode==Women && !browser && !still && !o.faces && tracks.count==1 &&
+                    !t.child && t.box.size.height>=.36 && ratio<.65 &&
+                    (!face || anchor.size.width<.20) && t.fairHasGender && t.fairFemale>=.15 &&
+                    bodyScore(image,t.box,YES)<.045)
+                    reliableFemale=YES;
                 if (uncertainBody) score=.5;
+                if (o.mode==Women && face && t.fairFemaleMatch && !t.child && primaryScore<.5)
+                    reliableFemale=YES;
                 if ((face || tracks.count==1) && !still && !browser && (o.mode==Women || o.mode==Men) &&
                     t.hasVoice && !(reliableFemale && t.voiceFemale<.5)) {
                     score=ubvFuseScore(score,YES,t.voiceFemale,t.voiceAt,now);
@@ -2690,9 +2907,126 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
             }
         }
     }
+    // A turn in low light can split one track into several short tracks.
+    // Keep an independently confirmed face position, never a body-only vote.
+    static CGRect dimFace;
+    static double dimAt;
+    static unsigned dimEpoch;
+    BOOL dimVideo=!still && !browser && !o.faces && darkFraction>.50 &&
+        (o.mode==Women || o.mode==Men);
+    if (!still && (!dimVideo || cut || epoch!=dimEpoch || now<dimAt || now-dimAt>1.55 ||
+                   rawSceneChange>18)) dimFace=CGRectZero;
+    if (dimVideo) {
+        dimEpoch=epoch;
+        for (UBTrack *t in valid) {
+            if (t.misses) continue;
+            if (CGRectIsEmpty(t.face)) {
+                if (o.mode==Men && !CGRectIsEmpty(dimFace) && now-dimAt<1.1 &&
+                    CGRectContainsPoint(t.box,CGPointMake(CGRectGetMidX(dimFace),CGRectGetMidY(dimFace))) &&
+                    difference(&prior,&grid,dimFace)<32 && t.box.size.width<.75)
+                    t.vote=(UBVote){0};
+                continue;
+            }
+            if (t.closeFemale && !t.child && t.closeFemaleAt==now &&
+                (fabs(t.roll)>.20 || fabs(t.yaw)>.65)) {
+                dimFace=t.face; dimAt=now;
+            } else if (overlap(t.face,dimFace)>.22) {
+                if (t.childFirm || (t.fairHasGender && t.fairFemale<.18)) dimFace=CGRectZero;
+                else if (t.fairHasGender && t.fairFemale>.35 && !t.child) {
+                    t.vote=(UBVote){.confirmed=-1,.candidate=-1,.count=2};
+                    dimFace=t.face;
+                }
+            }
+        }
+    }
+    // Track a side entrant only while segmentation supports a separate body.
+    // The reference is in memory and expires across players and long gaps.
+    static UBGrid edgeReference;
+    static CGRect edgeBox;
+    static unsigned edgeEpoch;
+    static double edgeAt;
+    if (edgeEpoch!=epoch || now<edgeAt || now-edgeAt>5) edgeBox=CGRectZero;
+    BOOL inspectSide=NO, sideGone=NO, strongMale=NO;
+    CGRect side=CGRectZero;
+    UBTrack *anchorTrack=nil;
+    if (!still && !browser && !hot && !o.faces && memoryAllowed && (o.mode==Women || o.mode==Men)) {
+        for (UBTrack *t in valid) {
+            if ((t.misses && !skipDetect) || t.face.size.width<.09 || t.face.size.width>.35 ||
+                fabs(CGRectGetMidX(t.face)-.5)<.13) continue;
+            if (!anchorTrack || anchorTrack.face.size.width<t.face.size.width) anchorTrack=t;
+        }
+        static UBTrack *lastAnchor;
+        static unsigned anchorEpoch;
+        static double anchorAt;
+        static CGRect maleFace;
+        static double maleAt;
+        if (cut || epoch!=anchorEpoch || now<maleAt || now-maleAt>.8) maleFace=CGRectZero;
+        if (cut || epoch!=anchorEpoch || now<anchorAt || now-anchorAt>.45) lastAnchor=nil;
+        if (!anchorTrack && lastAnchor && difference(&prior,&grid,lastAnchor.face)<20)
+            anchorTrack=lastAnchor;
+        else if (anchorTrack && !anchorTrack.misses) {
+            lastAnchor=anchorTrack; anchorEpoch=epoch; anchorAt=now;
+        }
+        if (anchorTrack) {
+            CGRect f=anchorTrack.face;
+            BOOL right=CGRectGetMidX(f)<.5;
+            BOOL otherFace=NO, raised=NO;
+            for (UBTrack *t in valid) {
+                if (t.face.size.width<=.07 || fabs(CGRectGetMidX(t.face)-CGRectGetMidX(f))<=.26) continue;
+                otherFace=YES;
+                if (!t.misses && !t.child && separateEdge(t.box,f) &&
+                    t.fairHasGender && t.fairFemale>=.80) raised=YES;
+            }
+            if (!otherFace || raised || (!CGRectIsEmpty(edgeBox) && now-edgeAt<3)) {
+                strongMale=anchorTrack.fairHasGender && anchorTrack.fairFemale<.15 &&
+                    !anchorTrack.visualFemale && !anchorTrack.closeFemale;
+                if (strongMale && !anchorTrack.misses) {
+                    maleFace=f; maleAt=now;
+                } else if (!CGRectIsEmpty(maleFace) && overlap(f,maleFace)>.45 &&
+                           (!anchorTrack.fairHasGender || anchorTrack.fairFemale<.4)) strongMale=YES;
+                inspectSide=YES;
+                // Prefer a fresh independent person detection on entry.
+                // Segmentation is still required on tracking-only frames.
+                CGRect b=CGRectZero;
+                if (!skipDetect) for (UBTrack *t in valid) {
+                    if (t.misses || t.child || !separateEdge(t.box,f) || t.box.size.height<=b.size.height) continue;
+                    b=t.box;
+                }
+                if (CGRectIsEmpty(b)) b=outerFigure(small,f);
+                BOOL sameSide=!CGRectIsEmpty(edgeBox) && (CGRectGetMidX(edgeBox)>.5)==right;
+                sideGone=sameSide && CGRectIsEmpty(b);
+                if (!CGRectIsEmpty(b)) {
+                    CGRect patch=CGRectInset(b,.24*b.size.width,.24*b.size.height);
+                    BOOL matched=sameSide && overlap(b,edgeBox)>.14 &&
+                        difference(&edgeReference,&grid,patch)<36;
+                    BOOL female=raised || matched || sideUpperFemale(image,b) ||
+                        (b.size.height>.30 && sideUpperFemale(image,CGRectInset(b,.035*b.size.width,0))) ||
+                        (classify(image,b,NO)<.26 && bodyScore(image,CGRectInset(b,.04*b.size.width,0),NO)<.35);
+                    for (UBTrack *t in valid) {
+                        if (t.misses || t.child || !CGRectIsEmpty(t.face) || t.box.size.width>.74 ||
+                            CGRectIntersectsRect(t.box,f) || overlap(t.box,b)<.30) continue;
+                        if (!female) female=t.vote.confirmed<0 || sideUpperFemale(image,t.box);
+                    }
+                    if (female) {
+                        if (!matched || now-edgeAt>.7) { edgeReference=grid; edgeEpoch=epoch; edgeAt=now; edgeBox=b; }
+                        side=CGRectIntersection(unit,CGRectInset(b,-.08*b.size.width,-.07*b.size.height));
+                        side.origin.y=1-CGRectGetMaxY(side);
+                    }
+                }
+            }
+        }
+    }
     regionSceneChange=rawSceneChange;
     NSMutableArray *selected=regions(valid,o,now);
     if (still) return selected;
+    if (dimVideo && o.mode==Women && !selected.count && !CGRectIsEmpty(dimFace) &&
+        rawSceneChange<14 && difference(&prior,&grid,dimFace)<45) {
+        CGRect r=portraitRegion(dimFace,valid);
+        r.origin.y=1-CGRectGetMaxY(r);
+        r=CGRectIntersection(r,videoContent);
+        if (!CGRectIsEmpty(r)) [selected addObject:[NSValue valueWithCGRect:r]];
+        needsConfirmation=YES;
+    }
     // A track may be rebuilt when Vision switches detectors or loses a
     // profile. Re-render a recent single region with CURRENT pixels only.
     // Never bridge a cut, an empty patch or a contrary prediction.
@@ -2706,7 +3040,7 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
         }
     }
     if (selected.count==1 && !fairTinySelected) {
-        recent=selected;
+        recent=[selected copy];
         recentTime=now;
     } else if (!selected.count && recent.count && now-recentTime<.55 &&
                regionSceneChange<8 && (o.mode==Women || o.mode==Men)) {
@@ -2729,9 +3063,113 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
             patch=CGRectOffset(patch,d.x,d.y);
             patch.origin.y=1-CGRectGetMaxY(patch);
             [selected addObject:[NSValue valueWithCGRect:CGRectIntersection(patch,unit)]];
-            recent=selected;
+            recent=[selected copy];
         } else recent=nil;
     } else if (selected.count>1) recent=nil;
+    // A single figure can split into a torso and a narrow fragment. Bridge
+    // short gaps with current pixels, without refreshing the evidence timer.
+    static CGRect soloMask;
+    static double soloAt;
+    static unsigned soloEpoch;
+    static BOOL nearTop;
+    BOOL approaching=nearTop && soloMask.size.height>.84 && soloMask.size.width>.48 &&
+        soloMask.origin.y<.10 && now-soloAt<.60 && !selected.count &&
+        valid.count<=1 && rawSceneChange>2 && rawSceneChange<32 && difference(&prior,&grid,CGRectMake(.4,.42,.2,.16))<24;
+    if (browser || o.mode!=Women || o.faces || epoch!=soloEpoch ||
+        ((cut || rawSceneChange>24) && !approaching) || now<soloAt || now-soloAt>1.25 || selected.count>1)
+        soloMask=CGRectZero;
+    soloEpoch=epoch;
+    if (!browser && o.mode==Women && !o.faces) {
+        CGRect current=CGRectZero;
+        if (selected.count==1) [selected.firstObject getValue:&current size:sizeof(current)];
+        BOOL fragment=!CGRectIsEmpty(current) && (current.size.width<soloMask.size.width*.67 ||
+            current.size.height<soloMask.size.height*.80 || current.origin.y>soloMask.origin.y+.10) &&
+            CGRectIntersectsRect(current,soloMask);
+        BOOL nearby=NO, conflict=NO;
+        for (UBTrack *t in valid) {
+            if (t.misses) continue;
+            CGRect top=CGRectMake(t.box.origin.x,1-CGRectGetMaxY(t.box),t.box.size.width,t.box.size.height);
+            if (!CGRectIntersectsRect(top,soloMask)) continue;
+            if (t.face.size.width>=.12 && t.fairHasGender && t.fairFemale<.30) conflict=YES;
+            if (t.childFirm && (!t.fairHasGender || t.fairFemale<.95)) conflict=YES;
+            if (t.fairHasGender && t.fairFemale>=.95 && t.face.size.width>=.12 &&
+                t.vote.confirmed!=1 && overlap(top,soloMask)>.25) nearby=YES;
+        }
+        // During a fast approach the head may leave the top edge before
+        // Vision produces a new body box. Require continuity at the torso.
+        if (!conflict && approaching && !CGRectIsEmpty(soloMask)) {
+            CGRect expanded=CGRectIntersection(CGRectInset(soloMask,-.12,-.12),unit);
+            [selected addObject:[NSValue valueWithCGRect:expanded]];
+        }
+        if ((nearTop || soloMask.size.width<.60) && !conflict && !selected.count && soloMask.size.height>.45 &&
+            now-soloAt<.45 && valid.count<=1 && rawSceneChange>2 && rawSceneChange<18) {
+            CGRect torso=CGRectMake(CGRectGetMidX(soloMask)-.08,
+                1-CGRectGetMidY(soloMask)-.09,.16,.18);
+            if (difference(&prior,&grid,torso)<28) {
+                CGRect expanded=CGRectInset(soloMask,-.12,-.22);
+                expanded=CGRectIntersection(expanded,unit);
+                [selected addObject:[NSValue valueWithCGRect:expanded]];
+            }
+        }
+        if (conflict) soloMask=CGRectZero;
+        if (!CGRectIsEmpty(soloMask) && !selected.count && nearby)
+            [selected addObject:[NSValue valueWithCGRect:soloMask]];
+        else if (!CGRectIsEmpty(soloMask) && fragment && now-soloAt<.35 && rawSceneChange<12)
+            selected[0]=[NSValue valueWithCGRect:CGRectUnion(current,soloMask)];
+        else if (!CGRectIsEmpty(current) && current.size.height>.40 && valid.count==1 &&
+                 !((UBTrack *)valid.firstObject).misses) {
+            soloMask=current;
+            UBTrack *subject=valid.firstObject;
+            nearTop=CGRectGetMaxY(subject.face)>.85 || (CGRectIsEmpty(subject.face) && nearTop && now-soloAt<.35);
+            soloAt=now;
+        }
+        if (selected.count==1 && current.size.height>.40 && current.size.width>.12) {
+            CGRect mask;
+            [selected.firstObject getValue:&mask size:sizeof(mask)];
+            CGFloat pad=MIN(mask.origin.y,.12*mask.size.height);
+            mask.origin.y-=pad;
+            mask.size.height+=pad;
+            selected[0]=[NSValue valueWithCGRect:mask];
+        }
+    }
+    if (inspectSide) {
+        CGRect f=anchorTrack.face;
+        CGPoint center=CGPointMake(CGRectGetMidX(f),1-CGRectGetMidY(f));
+        BOOL right=center.x<.5;
+        int label=strongMale ? 1 : anchorTrack.vote.confirmed;
+        BOOL opposite=label==(o.mode==Women ? 1 : -1);
+        BOOL hasAnchor=NO;
+        for (NSInteger i=(NSInteger)selected.count-1;i>=0;i--) {
+            CGRect r; [selected[i] getValue:&r size:sizeof(r)];
+            BOOL onSide=(CGRectGetMidX(r)>.5)==right;
+            if ((opposite && CGRectContainsPoint(r,center)) ||
+                (onSide && (sideGone || !CGRectIsEmpty(side)) && !CGRectContainsPoint(r,center)))
+                [selected removeObjectAtIndex:i];
+            else if (CGRectContainsPoint(r,center)) hasAnchor=YES;
+        }
+        if (o.mode==Men && label==1 && !hasAnchor && !anchorTrack.child) {
+            CGRect body=anchorTrack.box;
+            if (body.size.width>.75 || CGRectEqualToRect(body,f)) body=portraitRegion(f,valid);
+            body=CGRectIntersection(unit,CGRectInset(body,-.04,-.03));
+            body.origin.y=1-CGRectGetMaxY(body);
+            [selected addObject:[NSValue valueWithCGRect:body]];
+        }
+        if (o.mode==Men && !CGRectIsEmpty(side)) {
+            for (NSInteger i=selected.count;i>0;i--) {
+                CGRect r; [selected[i-1] getValue:&r size:sizeof(r)];
+                if (!CGRectContainsPoint(r,center)) continue;
+                CGFloat boundary=right ? MAX(CGRectGetMaxX(f),side.origin.x) : MIN(f.origin.x,CGRectGetMaxX(side));
+                CGRect limit=right ? CGRectMake(0,0,boundary,1) : CGRectMake(boundary,0,1-boundary,1);
+                selected[i-1]=[NSValue valueWithCGRect:CGRectIntersection(r,limit)];
+            }
+        }
+        if (o.mode==Women && !CGRectIsEmpty(side)) [selected addObject:[NSValue valueWithCGRect:side]];
+        if (sideGone) { recent=nil; soloMask=CGRectZero; }
+        if (rawSceneChange>2 || sideGone || !CGRectIsEmpty(side)) needsConfirmation=YES;
+    }
+    // Recheck fast motion and transient gaps before the normal playback interval.
+    if (!browser && o.mode==Women && !o.faces && !CGRectIsEmpty(soloMask) &&
+        (rawSceneChange>10 || (!selected.count && now-soloAt<.45))) needsConfirmation=YES;
     if (!still) priorSceneChange=rawSceneChange;
     prior=grid;
     // Materialize the previous frame lazily only if recovery tracking needs it.
@@ -2758,6 +3196,7 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
             holdMask=near;
         } else holdMask=NO;
     }
+    if (sideGone) holdMask=NO;
     videoTracks = valid;
     return selected;
 }
@@ -2823,6 +3262,10 @@ static NSArray *render(CIImage *image, NSArray *boxes, Options o) {
     return tiles;
 }
 
+// Main queue only. A close-up can briefly lose both the face and body
+// when the subject passes the lens. Never extend the deadline on a miss.
+static double closeUntil;
+static NSArray *alternate;
 static void show(CALayer *layer, CGSize size, NSArray *boxes, UIImage *shape, NSArray *tiles) {
     // A render failure is not a negative detection. Replace the previous
     // overlay and install its successor within one Core Animation transaction.
@@ -2831,10 +3274,18 @@ static void show(CALayer *layer, CGSize size, NSArray *boxes, UIImage *shape, NS
     if (!tiles.count || !layer.superlayer) {
         // Keep the last painted region through a brief detector/classifier
         // gap, but never across an active scene cut or an idle player.
+        if (!boxes.count && CACurrentMediaTime()-lastCutTime>.25 && cover.superlayer==layer && layer==active && opt.mode==Women &&
+            !alternate.count && CACurrentMediaTime()<closeUntil) return;
         if (!boxes.count && holdMask && cover && cover.superlayer && layer==active &&
             CACurrentMediaTime()-lastPaint<.65 && CACurrentMediaTime()-lastCutTime>.22) return;
         [cover removeFromSuperlayer]; cover=nil;
         return;
+    }
+    closeUntil=0;
+    if (activeRenderer && layer==active && opt.mode==Women && !opt.faces && boxes.count==1) {
+        CGRect r=[boxes.firstObject CGRectValue];
+        if (r.origin.y<.36 && r.size.height>.52 && r.size.width>.24 && fabs(CGRectGetMidX(r)-.5)<.17)
+            closeUntil=CACurrentMediaTime()+.65;
     }
     CGRect bounds = layer.bounds;
     NSString *gravity = layer == webVideo ? AVLayerVideoGravityResizeAspect : [(AVPlayerLayer *)layer videoGravity];
@@ -2879,7 +3330,6 @@ static void show(CALayer *layer, CGSize size, NSArray *boxes, UIImage *shape, NS
 
 // Only retain normalized boxes on the main queue. A switch can reuse
 // the displayed sample buffer without another Vision pass.
-static NSArray *alternate;
 static double alternateTime;
 static int alternateMode, previewMode;
 static unsigned alternateEpoch;
@@ -2953,7 +3403,7 @@ static void submit(CALayer *layer, CVPixelBufferRef buffer, NSData *jpeg) {
             busy=false; return;
         }
         CGSize size = image.extent.size;
-        NSArray *boxes = analyzeFrame(image,o,epoch,hot,NO,jpeg!=nil);
+        NSArray *boxes=analyzeFrame(image,o,epoch,hot,NO,jpeg!=nil);
         Options other=o;
         other.mode=o.mode==Women ? Men : Women;
         NSArray *nextBoxes=(o.mode==Men || o.mode==Women) ? regions(videoTracks,other,now) : nil;
@@ -2990,6 +3440,8 @@ static void submit(CALayer *layer, CVPixelBufferRef buffer, NSData *jpeg) {
                 if (useDOM) paintWeb(@"video",videoID,boxes,0,0);
                 else show(layer,size,boxes,shape,tiles);
             }
+            // A displayed cut invalidated this analysis. Do not throttle the replacement frame.
+            if (epoch!=generation) { due=0; busy=false; return; }
             double interval=retrySoon ? .04 :
                 NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious ? .30 :
                 (boxes.count || nextBoxes.count) ? .14 : emptyScene ? .25 : .20;
@@ -3002,6 +3454,7 @@ static void submit(CALayer *layer, CVPixelBufferRef buffer, NSData *jpeg) {
 static void resetVideo(void) {
     UBVoiceRestart();
     discardPrepared();
+    closeUntil=0;
     generation++; previewMode=Off; due = 0; lastFrame=0;
     if (lastBuffer) { CVPixelBufferRelease(lastBuffer); lastBuffer=NULL; }
     retryFrame=NO; requested=0;
@@ -3252,7 +3705,9 @@ static void togglePanel(void) {
             if (displayedCut(lastBuffer,current)) {
                 generation++;
                 alternate=nil;
-                [cover removeFromSuperlayer]; cover=nil;
+                if (opt.mode!=Women || CACurrentMediaTime()>=closeUntil) {
+                    [cover removeFromSuperlayer]; cover=nil;
+                }
                 retryFrame=YES;
             }
             if (current) CVPixelBufferRelease(current);
