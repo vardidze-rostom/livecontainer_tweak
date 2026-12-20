@@ -625,6 +625,39 @@ static BOOL closeFemaleMatch(double female, double aligned, double age, double a
 static inline BOOL ubvStrongFemaleCrop(double original,double consensus,double roll,double width) {
     return original<=.07 && consensus<=.10 && fabs(roll)<=.35 && width>=.12;
 }
+static inline BOOL ubvFaceBodyBlocked(BOOL face,BOOL strongProfileBody,BOOL weakFace,
+                                      double score,double original,int sign) {
+    if (!face || strongProfileBody) return NO;
+    double disagreement=(score-.5)*sign;
+    double originalDisagreement=(original-.5)*sign;
+    return (!weakFace && (disagreement<-.03 || originalDisagreement<-.20)) ||
+           disagreement<-.20;
+}
+static inline BOOL ubvFairMaleVeto(int mode,BOOL face,BOOL hasGender,double fairFemale,
+                                   BOOL child,BOOL childFirm,BOOL reliableFemale) {
+    return mode==Women && face && !child && !childFirm && hasGender && fairFemale<.05 &&
+           !reliableFemale;
+}
+static inline BOOL ubvClippedSmallFace(CGRect face) {
+    return !CGRectIsEmpty(face) && face.size.width<.16 &&
+           (face.origin.x<=.01 || CGRectGetMaxX(face)>=.99 ||
+            face.origin.y<=.01 || CGRectGetMaxY(face)>=.99);
+}
+static inline BOOL ubvVisualFemaleConflict(double fairFemale,BOOL hasGender,
+                                           BOOL hasVoice,BOOL maleVoice,double score) {
+    if (!hasGender) return NO;
+    if (score>.5 && fairFemale<.30) return YES;
+    return fairFemale<.20 && (maleVoice || !hasVoice);
+}
+static inline BOOL ubvProfileRescueRejected(BOOL visual,double score,double primary,
+                                            BOOL maleVoice,double voiceFemale) {
+    return visual && (score>.70 || primary>.70 || (maleVoice && voiceFemale<.25));
+}
+static inline BOOL ubvSideFemale(double clsVal,double bodyVal,BOOL raised,BOOL matched,
+                                 BOOL upper,BOOL inset) {
+    if (clsVal>=.32) return NO;
+    return raised || matched || upper || inset || (clsVal<.26 && bodyVal<.35);
+}
 static double ubvFuseScore(double score,BOOL hasVoice,double voiceFemale,double voiceAt,double now) {
     if (!hasVoice || !isfinite(voiceFemale) || voiceAt<=0 || now<voiceAt-.25 || now-voiceAt>15.0) return score;
     if (voiceFemale<.5 && score<.5) return .5;
@@ -1720,6 +1753,7 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
         CGRect anchor = face ? t.face : t.box;
         BOOL profileFace = face && (fabs(t.yaw)>.8 || fabs(t.pitch)>.7);
         BOOL weakFace = profileFace || (face && MAX(anchor.size.width,anchor.size.height)<.12);
+        BOOL clippedSmall = face && !browser && ubvClippedSmallFace(anchor);
         BOOL altLow=NO;
         if (face && !still && !browser && anchor.size.width>=.18 && anchor.size.height>=.10) {
             UBFacePatch curPatch;
@@ -2037,8 +2071,8 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                 t.childPrev2 = best.childPrev2;
                 t.childChecks = best.childChecks;
                 t.altChecked = best.altChecked;
-                t.fairHasGender = best.fairHasGender;
-                t.fairFemale = best.fairFemale;
+                t.fairHasGender = sameLook ? best.fairHasGender : NO;
+                t.fairFemale = sameLook ? best.fairFemale : 0;
                 t.personAt = best.personAt;
                 if (!dropFair && sameLook) {
                     t.hasVoice = best.hasVoice;
@@ -2220,6 +2254,7 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                                  childP<.70 && flippedFemale>=.10 &&
                                  (female>=.70 || flippedFemale>=.50))
                             rescue=YES;
+                        if (clippedSmall) rescue=NO;
                         if (rescue) {
                             if (anchor.size.width<.18 && !nearFrameEdge(anchor) &&
                                 !upsideDown && !smallFlip && !profileRescue) {
@@ -2332,12 +2367,16 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                 BOOL strongVisualFemale=NO;
                 if (face && o.mode==Women) {
                     BOOL strongCrop=ubvStrongFemaleCrop(originalFace,score,t.roll,anchor.size.width);
+                    BOOL noVisualSupport=t.fairHasGender && t.fairFemale<.20 &&
+                        (maleVoice || !t.hasVoice);
                     if (strongCrop) {
                         if (t.strongFemaleRun<2) t.strongFemaleRun++;
-                        if (t.strongFemaleRun>=2 || (t.fairHasGender && t.fairFemale>=.80)) t.strongFemaleAt=now;
+                        if ((t.strongFemaleRun>=2 || (t.fairHasGender && t.fairFemale>=.80)) &&
+                            !noVisualSupport) t.strongFemaleAt=now;
                     } else t.strongFemaleRun=0;
                     strongVisualFemale=t.strongFemaleAt>0 && now-t.strongFemaleAt<=1.0;
-                    if (strongVisualFemale && score>.5 && t.fairHasGender && t.fairFemale<.30) {
+                    if (strongVisualFemale &&
+                        ubvVisualFemaleConflict(t.fairFemale,t.fairHasGender,t.hasVoice,maleVoice,score)) {
                         strongVisualFemale=NO;
                         t.strongFemaleRun=0;
                         t.strongFemaleAt=0;
@@ -2346,7 +2385,14 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
 #if TARGET_OS_OSX
                 t.strongFemaleRun=0; t.strongFemaleAt=0; strongVisualFemale=NO;
 #endif
-                BOOL reliableFemale=(face && t.closeFemale && !t.child) ||
+                if (ubvProfileRescueRejected(t.visualFemale,score,primaryScore,
+                                             maleVoice,t.voiceFemale)) {
+                    t.visualFemale=NO;
+                    t.fairAdultFemale=NO;
+                    t.fairRun=0;
+                    if (t.vote.confirmed==-1) t.vote=(UBVote){0};
+                }
+                BOOL reliableFemale=(face && t.closeFemale && !t.child && !maleVoice) ||
                     (o.mode==Women && (strongVisualFemale || (t.visualFemale && !t.child)));
                 BOOL narrowBody=relativeHeight>.32 && ratio<.65;
                 BOOL weakBody=weakFace && relativeHeight>.18 && ratio<.80;
@@ -2445,11 +2491,8 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                         // protects clear male faces in group shots; profile
                         // women keep their established label through the
                         // temporal guards instead.
-                        if (face && !strongProfileBody) {
-                            CGFloat disagreement=(score-.5)*sign;
-                            if ((!weakFace && disagreement<-.03) || disagreement<-.20)
-                                corroborated=NO;
-                        }
+                        if (ubvFaceBodyBlocked(face,strongProfileBody,weakFace,score,originalFace,sign))
+                            corroborated=NO;
                         if (!corroborated && best && best.vote.confirmed==sign &&
                             sceneChange<18 && overlap(best.box,t.box)>.48 &&
                             fabs(median-.5)>.12 && difference(&grid,&prior,t.box)<26)
@@ -2699,6 +2742,11 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                     result=(UBVote){.confirmed=t.memoryLabel,.candidate=t.memoryLabel,.count=2,.doubts=0};
                     t.supported=now;
                 }
+                if (ubvFairMaleVeto(o.mode,face,t.fairHasGender,t.fairFemale,
+                                    t.child,t.childFirm,reliableFemale) && result.confirmed==-1)
+                    result=(UBVote){0};
+                if (o.mode==Women && clippedSmall && !reliableFemale && result.confirmed==-1)
+                    result=(UBVote){0};
                 t.vote=result;
             }
             }
@@ -2999,9 +3047,12 @@ static NSArray *analyzeFrame(CIImage *image, Options o, unsigned epoch, BOOL hot
                     CGRect patch=CGRectInset(b,.24*b.size.width,.24*b.size.height);
                     BOOL matched=sameSide && overlap(b,edgeBox)>.14 &&
                         difference(&edgeReference,&grid,patch)<36;
-                    BOOL female=raised || matched || sideUpperFemale(image,b) ||
-                        (b.size.height>.30 && sideUpperFemale(image,CGRectInset(b,.035*b.size.width,0))) ||
-                        (classify(image,b,NO)<.26 && bodyScore(image,CGRectInset(b,.04*b.size.width,0),NO)<.35);
+                    BOOL upper=sideUpperFemale(image,b);
+                    BOOL inset=b.size.height>.30 &&
+                        sideUpperFemale(image,CGRectInset(b,.035*b.size.width,0));
+                    double clsVal=classify(image,b,NO);
+                    double bodyVal=bodyScore(image,CGRectInset(b,.04*b.size.width,0),NO);
+                    BOOL female=ubvSideFemale(clsVal,bodyVal,raised,matched,upper,inset);
                     for (UBTrack *t in valid) {
                         if (t.misses || t.child || !CGRectIsEmpty(t.face) || t.box.size.width>.74 ||
                             CGRectIntersectsRect(t.box,f) || overlap(t.box,b)<.30) continue;
@@ -3210,7 +3261,9 @@ static NSArray *detect(CIImage *image, Options o, unsigned epoch, BOOL hot) {
 }
 #endif
 
+#import "Timeline.h"
 #if !TARGET_OS_OSX
+
 #import "Media.h"
 // Map selected rectangles to instance IDs by sampling their centers.
 static UIImage *silhouette(CIImage *image, NSArray *boxes) {
@@ -3326,6 +3379,7 @@ static void show(CALayer *layer, CGSize size, NSArray *boxes, UIImage *shape, NS
     [CATransaction commit];
 }
 
+#import "Preview.h"
 #import "Pictures.h"
 
 // Only retain normalized boxes on the main queue. A switch can reuse
@@ -3697,8 +3751,10 @@ static void togglePanel(void) {
     [pan setTranslation:CGPointZero inView:button.window];
 }
 + (void)capture:(CADisplayLink *)link {
-    if (!active || CACurrentMediaTime()<due || !opt.mode ||
+    if (!active || !opt.mode ||
         UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) return;
+    if (activeRenderer && previewTick()) return;
+    if (CACurrentMediaTime()<due) return;
     if (busy) {
         if (activeRenderer && lastBuffer && cover && CACurrentMediaTime()-lastFrame>.045) {
             CVPixelBufferRef current=[activeRenderer copyDisplayedPixelBuffer];
@@ -3852,6 +3908,7 @@ __attribute__((constructor)) static void start(void) {
         worker = dispatch_queue_create("UniversalBlur.analysis",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0));
         logHandle = os_log_create("UniversalBlur","performance");
         UBVoiceInstall();
+        installPreview();
 
         names = @[@"Выкл.",@"Женщин",@"Мужчин",@"Всех",@"Только неопределённых"];
         NSArray *a = [NSUserDefaults.standardUserDefaults arrayForKey:@"UniversalBlur.v1"];
