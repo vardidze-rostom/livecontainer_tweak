@@ -30,7 +30,7 @@ cp UniversalBlur/OpenVINO-LICENSE UniversalBlur/NOTICE LICENSE "$pkg/UBModels/"
 xxd -i UniversalBlur/Media.js > "$out/Media.h"
 xcrun --sdk iphoneos clang -I"$out" -arch arm64 -miphoneos-version-min=17.4 -dynamiclib -fobjc-arc -O2 -Wall \
   -install_name @rpath/UniversalBlur.dylib UniversalBlur/Blur.m UniversalBlur/Voice.m -o "$pkg/UniversalBlur.dylib" \
-  -framework AVKit -framework WebKit -framework UIKit -framework Foundation -framework QuartzCore -framework AVFoundation -framework CoreMedia \
+  -framework VideoToolbox -framework AVKit -framework WebKit -framework UIKit -framework Foundation -framework QuartzCore -framework AVFoundation -framework CoreMedia \
   -framework CoreVideo -framework CoreImage -framework Vision -framework CoreML -framework CoreGraphics -framework AudioToolbox
 codesign -f -s - "$pkg/UniversalBlur.dylib"
 (cd "$out" && zip -Xqr UniversalBlur.zip UniversalBlur)

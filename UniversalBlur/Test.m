@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#define CGRectValue rectValue
 #define valueWithCGRect valueWithRect
 #import "Blur.m"
 #include <assert.h>
@@ -10,7 +11,25 @@ static CIImage *fixture(NSString *file, int offset) {
     assert(face);
     return [[face imageByApplyingTransform:CGAffineTransformMake(190/face.extent.size.width,0,0,190/face.extent.size.height,120+offset,130)] imageByCompositingOverImage:background];
 }
+static UBPrediction *prediction(double pts,NSArray *boxes) {
+    UBPrediction *r=[UBPrediction new];
+    r.pts=pts; r.boxes=boxes; r.tiles=boxes;
+    return r;
+}
+
+static void testTimeline(void) {
+    NSValue *a=[NSValue valueWithCGRect:CGRectMake(.1,.2,.3,.6)];
+    NSValue *b=[NSValue valueWithCGRect:CGRectMake(.6,.2,.3,.6)];
+    UBPrediction *one=prediction(1,@[a]), *two=prediction(1.1,@[a,b]);
+    assert(predictionAt(@[one,two],1).boxes.count==2);
+    assert(predictionAt(@[two,prediction(1.2,@[a])],1.2).boxes.count==1);
+    assert(predictionAt(@[prediction(.8,@[b]),one,prediction(1.22,@[b])],1).boxes.count==2);
+    assert(predictionAt(@[prediction(.8,@[a]),one,prediction(1.22,@[b])],1)==one);
+    assert(predictionAt(@[one,prediction(1.17,@[b]),prediction(1.3,@[b])],1).boxes.count==2);
+    assert(!predictionAt(@[one,two],2));
+}
 int main(void) {
+    @autoreleasepool { testTimeline(); }
     @autoreleasepool {
         // Mirrored edge entries, merged detections, and a departing hand.
         CGRect neighbour=CGRectMake(.12,.49,.15,.13);
@@ -22,6 +41,30 @@ int main(void) {
         assert(shoulderFaceAgreement(.88,.21,.73,.12));
         assert(!shoulderFaceAgreement(.94,.78,.20,.10));
         assert(!shoulderFaceAgreement(.88,.21,.73,.70));
+        assert(ubvFaceBodyBlocked(YES,NO,NO,.5,.82,-1));
+        assert(!ubvFaceBodyBlocked(YES,NO,YES,.5,.82,-1));
+        assert(!ubvFaceBodyBlocked(YES,YES,NO,.5,.82,-1));
+        assert(!ubvFaceBodyBlocked(YES,NO,NO,.5,.5,-1));
+        assert(ubvFairMaleVeto(Women,YES,YES,.0,NO,NO,NO));
+        assert(!ubvFairMaleVeto(Women,YES,YES,.08,NO,NO,NO));
+        assert(!ubvFairMaleVeto(Men,YES,YES,.0,NO,NO,NO));
+        assert(!ubvFairMaleVeto(Women,YES,YES,.0,NO,NO,YES));
+        assert(ubvClippedSmallFace(CGRectMake(0,.571,.086,.049)));
+        assert(!ubvClippedSmallFace(CGRectMake(.3,.5,.2,.15)));
+        assert(!ubvClippedSmallFace(CGRectMake(.08,.5,.1,.1)));
+        assert(ubvVisualFemaleConflict(.16,YES,YES,YES,.07));
+        assert(!ubvVisualFemaleConflict(.96,YES,YES,YES,.01));
+        assert(!ubvVisualFemaleConflict(.24,YES,YES,NO,.01));
+        assert(ubvVisualFemaleConflict(.16,YES,NO,NO,.01));
+        assert(!ubvVisualFemaleConflict(.24,YES,YES,YES,.01));
+        assert(ubvProfileRescueRejected(YES,.885,.885,NO,0));
+        assert(ubvProfileRescueRejected(YES,.5,.5,YES,.21));
+        assert(!ubvProfileRescueRejected(YES,.01,.48,YES,.32));
+        assert(!ubvProfileRescueRejected(NO,.99,.99,YES,.05));
+        assert(ubvSideFemale(.10,.22,NO,YES,YES,YES));
+        assert(!ubvSideFemale(.47,.45,NO,YES,NO,NO));
+        assert(!ubvSideFemale(.64,.62,NO,NO,YES,YES));
+        assert(!ubvSideFemale(.48,.35,YES,NO,YES,YES));
         UBVote v = UBObserve((UBVote){0},.02,1);
         assert(!v.confirmed);
         v = UBObserve(v,.05,1);
