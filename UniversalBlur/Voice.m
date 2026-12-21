@@ -6,14 +6,12 @@
 #include <string.h>
 #include <stdint.h>
 
-#if !TARGET_OS_OSX
+#if !TARGET_OS_OSX || defined(UBV_TEST_PIPELINE)
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
-#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
-#import <os/lock.h>
 #import <stdatomic.h>
 #define UBV_HAVE_MODEL 1
 #endif
@@ -202,7 +200,7 @@ float UBVoiceClassifySamples(const float *samples, int count, float *logitOut) {
             double v = 0.0;
             for (int n = 0; n < UBV_NMELS; n++) v += ubvDct[k][n] * dbs[n * UBV_FRAMES + t];
             vals[t] = (float)v;
-            mean += v;
+            mean += vals[t];
         }
         mean /= UBV_FRAMES;
         double var = 0.0;
@@ -256,28 +254,12 @@ float UBVoiceClassifySamples(const float *samples, int count, float *logitOut) {
 }
 #endif
 
-#if TARGET_OS_OSX
-static double ubvTestProb = 0.5;
-static double ubvTestAt;
-static int ubvTestValid;
-
+#if TARGET_OS_OSX && !defined(UBV_TEST_PIPELINE)
 void UBVoiceInstall(void) {}
-void UBVoiceReset(void) { ubvTestValid = 0; }
-void UBVoiceRestart(void) { ubvTestValid = 0; }
 void UBVoiceSetActive(int active) { (void)active; }
-void UBVoiceSetTestState(double probFemale, double updatedAt) {
-    ubvTestProb = probFemale;
-    ubvTestAt = updatedAt;
-    ubvTestValid = 1;
-}
-void UBVoiceClearTestState(void) { ubvTestValid = 0; }
-int UBVoiceGetState(double now, double maxAge, double *probFemale, double *updatedAt) {
-    (void)now;
-    (void)maxAge;
-    if (!ubvTestValid) return 0;
-    if (probFemale) *probFemale = ubvTestProb;
-    if (updatedAt) *updatedAt = ubvTestAt;
-    return 1;
+double UBVoiceForFrame(CMTimebaseRef timebase, double pts) {
+    (void)timebase; (void)pts;
+    return NAN;
 }
 #ifndef UBV_HAVE_MODEL
 float UBVoiceClassifySamples(const float *samples, int count, float *logitOut) {
@@ -287,115 +269,42 @@ float UBVoiceClassifySamples(const float *samples, int count, float *logitOut) {
 }
 #endif
 #else
-static os_unfair_lock ubvStateLock = OS_UNFAIR_LOCK_INIT;
-static double ubvProbFemale = 0.5;
-static double ubvUpdatedAt;
-static int ubvStateActive;
 static atomic_bool ubvEnabled;
-
-static double ubvNow(void) { return CACurrentMediaTime(); }
-
-void UBVoiceReset(void) {
-    os_unfair_lock_lock(&ubvStateLock);
-    ubvProbFemale = 0.5;
-    ubvUpdatedAt = 0.0;
-    ubvStateActive = 0;
-    os_unfair_lock_unlock(&ubvStateLock);
-}
-
-void UBVoiceSetTestState(double probFemale, double updatedAt) { (void)probFemale; (void)updatedAt; }
-void UBVoiceClearTestState(void) {}
-
-int UBVoiceGetState(double now, double maxAge, double *probFemale, double *updatedAt) {
-    os_unfair_lock_lock(&ubvStateLock);
-    int ok = ubvStateActive && ubvUpdatedAt > 0.0 && now >= ubvUpdatedAt - 0.05 &&
-        now - ubvUpdatedAt <= maxAge;
-    if (ok) {
-        if (probFemale) *probFemale = ubvProbFemale;
-        if (updatedAt) *updatedAt = ubvUpdatedAt;
-    }
-    os_unfair_lock_unlock(&ubvStateLock);
-    return ok;
-}
-
-static void ubvPublish(double probFemale) {
-    os_unfair_lock_lock(&ubvStateLock);
-    ubvProbFemale = probFemale;
-    ubvUpdatedAt = ubvNow();
-    ubvStateActive = 1;
-    os_unfair_lock_unlock(&ubvStateLock);
-}
-
-// Rolling 3-second PCM buffer analyzed on the serial voice queue.
-static float ubvRing[UBV_WINDOW];
-static int ubvRingWrite, ubvRingCount, ubvSinceInfer;
-static int ubvHaveEstimate;
-static double ubvSmoothed = 0.5;
-static double ubvLastInferWall;
-static int ubvInitSign, ubvInitCount;
 static dispatch_queue_t ubvQueue;
 
-static double ubvRingRms(int samples) {
-    int n = MIN(samples, ubvRingCount);
-    if (n <= 0) return 0.0;
-    double sum = 0.0;
-    for (int i = 0; i < n; i++) {
-        int idx = (ubvRingWrite - 1 - i + UBV_WINDOW) % UBV_WINDOW;
-        double v = ubvRing[idx];
-        sum += v * v;
-    }
-    return sqrt(sum / n);
+// YouTube can enqueue over four seconds of audio before a frame appears.
+// Keep the most recent windows (including silence) in presentation order.
+typedef struct { double end, female; } UBVEstimate;
+enum { UBVHistorySize = 16, UBVStep = 12000 };
+typedef struct { UBVEstimate estimates[UBVHistorySize]; int count; } UBVHistory;
+
+static void ubvRecord(UBVHistory *h, double end, double female) {
+    if (h->count && end <= h->estimates[0].end) h->count = 0;
+    int keep = MIN(h->count, UBVHistorySize - 1);
+    memmove(h->estimates + 1, h->estimates, keep * sizeof(UBVEstimate));
+    h->estimates[0] = (UBVEstimate){end, female};
+    h->count = keep + 1;
 }
 
-static void ubvAnalyzeRing(void) {
-    float window[UBV_WINDOW];
-    memset(window, 0, sizeof(window));
-    int count = MIN(ubvRingCount, UBV_WINDOW);
-    if (count > 0) {
-        int start = (ubvRingWrite - count + UBV_WINDOW) % UBV_WINDOW;
-        int first = MIN(count, UBV_WINDOW - start);
-        memcpy(window, ubvRing + start, first * sizeof(float));
-        if (first < count) memcpy(window + first, ubvRing, (count - first) * sizeof(float));
+static double ubvEstimateAt(const UBVHistory *h, double pts) {
+    for (int i = 0; i + 1 < h->count; i++) {
+        UBVEstimate a = h->estimates[i], b = h->estimates[i + 1];
+        if (a.end > pts) continue;
+        if (pts - a.end > 1.0 || a.end - b.end > 1.0) return NAN;
+        if ((a.female <= .25 && b.female <= .25) ||
+            (a.female >= .75 && b.female >= .75)) return (a.female + b.female) / 2;
+        return NAN;
     }
-    float logit = 0.0f;
-    float prob = UBVoiceClassifySamples(window, count, &logit);
-    if (!ubvHaveEstimate) {
-        int sign = prob >= .5 ? 1 : -1;
-        if (sign == ubvInitSign) ubvInitCount++;
-        else { ubvInitSign = sign; ubvInitCount = 1; }
-        if (ubvInitCount >= 2) {
-            ubvSmoothed = prob;
-            ubvHaveEstimate = 1;
-            ubvInitCount = 0;
-        }
-    } else {
-        ubvSmoothed = 0.85 * ubvSmoothed + 0.15 * prob;
-    }
-    if (ubvHaveEstimate) ubvPublish(ubvSmoothed);
+    return NAN;
 }
 
-static void UBVFeedSamples(const float *samples, int count) {
-    if (!samples || count <= 0 || !atomic_load(&ubvEnabled)) return;
-    int offset = 0;
-    while (offset < count) {
-        int chunk = MIN(count - offset, UBV_WINDOW - ubvRingWrite);
-        memcpy(ubvRing + ubvRingWrite, samples + offset, chunk * sizeof(float));
-        ubvRingWrite = (ubvRingWrite + chunk) % UBV_WINDOW;
-        ubvRingCount = MIN(UBV_WINDOW, ubvRingCount + chunk);
-        ubvSinceInfer += chunk;
-        offset += chunk;
-        if (ubvSinceInfer >= 12000) {
-            ubvSinceInfer = 0;
-            double wall = ubvNow();
-            if (wall - ubvLastInferWall >= 0.55 && ubvRingCount >= 2400) {
-                double rms = ubvRingRms(8000);
-                if (rms >= 0.06) {
-                    ubvLastInferWall = wall;
-                    ubvAnalyzeRing();
-                }
-            }
-        }
-    }
+@class UBVoiceDecoder;
+static NSMapTable<AVSampleBufferAudioRenderer *, UBVoiceDecoder *> *ubvDecoders;
+
+// Sibling audio and video timebases have distinct identities, but share
+// their synchronizer's source timebase. Never match on timestamps alone.
+static id ubvSource(CMTimebaseRef timebase) {
+    return timebase ? CFBridgingRelease(CMTimebaseCopySourceTimebase(timebase)) : nil;
 }
 
 typedef struct {
@@ -425,20 +334,78 @@ static OSStatus UBVInputProc(AudioConverterRef converter, UInt32 *ioNumberPacket
     return noErr;
 }
 
-@interface UBVoiceDecoder : NSObject
-- (NSData *)decode:(CMSampleBufferRef)sb;
+@interface UBVoiceDecoder : NSObject {
+@public
+    UBVHistory history;  // Protected by the same lock as ubvDecoders.
+}
+@property(nonatomic,strong) id source;
+- (void)consume:(CMSampleBufferRef)buffer;
 @end
+
+double UBVoiceForFrame(CMTimebaseRef timebase, double pts) {
+    if (!atomic_load(&ubvEnabled) || !isfinite(pts)) return NAN;
+    id source = ubvSource(timebase);
+    if (!source) return NAN;
+    double result = NAN;
+    @synchronized (ubvDecoders) {
+        for (UBVoiceDecoder *decoder in ubvDecoders.objectEnumerator) {
+            if (decoder.source != source) continue;
+            double p = ubvEstimateAt(&decoder->history, pts);
+            if (!isfinite(p)) continue;
+            if (isfinite(result) && (p < .5) != (result < .5)) return NAN;
+            result = p;
+        }
+    }
+    return result;
+}
 
 @implementation UBVoiceDecoder {
     AudioConverterRef _converter;
     AudioStreamBasicDescription _inFormat;
     float *_decoded;
     size_t _capacity;
+    // Only the serial voice queue accesses the per-renderer PCM window.
+    float *_window;
+    int _count, _sinceInfer;
+    double _end;
 }
 
 - (void)dealloc {
     if (_converter) AudioConverterDispose(_converter);
     free(_decoded);
+    free(_window);
+}
+
+- (void)feed:(const float *)samples count:(int)count pts:(double)pts {
+    if (!_window) _window = calloc(UBV_WINDOW, sizeof(float));
+    if (!_window) return;
+    if (_count && fabs(pts - _end) > .10) {
+        _count = _sinceInfer = 0;
+        @synchronized (ubvDecoders) { history.count = 0; }
+    }
+    for (int offset = 0; offset < count; ) {
+        int chunk = MIN(count - offset, UBVStep - _sinceInfer);
+        if (_count + chunk > UBV_WINDOW) {
+            // Evict one hop at a time, even for tiny renderer packets.
+            memmove(_window, _window + UBVStep, (UBV_WINDOW - UBVStep) * sizeof(float));
+            _count -= UBVStep;
+        }
+        memcpy(_window + _count, samples + offset, chunk * sizeof(float));
+        _count += chunk;
+        _sinceInfer += chunk;
+        offset += chunk;
+        _end = pts + (double)offset / UBV_SR;
+        if (_sinceInfer < UBVStep) continue;
+        _sinceInfer = 0;
+        double power = 0;
+        for (int i = _count - 8000; i < _count; i++) {
+            double sample = _window[i];
+            power += sample * sample;
+        }
+        double prob = power >= 8000 * .06 * .06 ?
+            UBVoiceClassifySamples(_window, _count, NULL) : NAN;
+        @synchronized (ubvDecoders) { ubvRecord(&history, _end, prob); }
+    }
 }
 
 - (BOOL)ensureConverter:(CMAudioFormatDescriptionRef)fmt {
@@ -524,78 +491,69 @@ static OSStatus UBVInputProc(AudioConverterRef converter, UInt32 *ioNumberPacket
     OSStatus status = AudioConverterFillComplexBuffer(_converter, UBVInputProc, &ctx,
                                                       &frames, &out, NULL);
     if (status != noErr || frames == 0) return nil;
-    return [NSData dataWithBytes:_decoded length:frames * sizeof(float)];
+    return [NSData dataWithBytesNoCopy:_decoded length:frames * sizeof(float) freeWhenDone:NO];
+}
+
+- (void)consume:(CMSampleBufferRef)buffer {
+    double pts = CMTimeGetSeconds(CMSampleBufferGetOutputPresentationTimeStamp(buffer));
+    if (!isfinite(pts)) return;
+    NSData *pcm = [self decode:buffer];
+    if (pcm.length) [self feed:pcm.bytes count:(int)(pcm.length / sizeof(float)) pts:pts];
 }
 @end
 
-static const char UBVDecoderKey;
 static void (*UBOrigEnqueue)(id, SEL, CMSampleBufferRef);
 static void (*UBOrigFlush)(id, SEL);
 static void (*UBOrigFlushFrom)(id, SEL, CMTime, void (^)(BOOL));
 static atomic_int ubvPending;
 static int ubvInstalled;
-static int ubvSawAudio;
 
-static void UBVEnqueue(id renderer, SEL selector, CMSampleBufferRef buffer) {
+static void UBVEnqueue(AVSampleBufferAudioRenderer *renderer, SEL selector, CMSampleBufferRef buffer) {
     if (UBOrigEnqueue) UBOrigEnqueue(renderer, selector, buffer);
-    if (!atomic_load(&ubvEnabled) || !buffer) return;
-    if (atomic_load(&ubvPending) > 96) return;
+    if (!atomic_load(&ubvEnabled) || !buffer || atomic_load(&ubvPending) > 96) return;
+    id source = ubvSource(renderer.timebase);
+    if (!source) return;
     UBVoiceDecoder *decoder;
-    @synchronized (renderer) {
-        decoder = objc_getAssociatedObject(renderer, &UBVDecoderKey);
-        if (!decoder) {
+    @synchronized (ubvDecoders) {
+        if (!atomic_load(&ubvEnabled)) return;
+        decoder = [ubvDecoders objectForKey:renderer];
+        if (decoder.source != source) {
             decoder = [UBVoiceDecoder new];
-            objc_setAssociatedObject(renderer, &UBVDecoderKey, decoder, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            decoder.source = source;
+            [ubvDecoders setObject:decoder forKey:renderer];
         }
     }
-    if (!decoder) return;
     atomic_fetch_add(&ubvPending, 1);
     CFRetain(buffer);
     dispatch_async(ubvQueue, ^{ @autoreleasepool {
-        NSData *pcm = [decoder decode:buffer];
+        if (atomic_load(&ubvEnabled)) [decoder consume:buffer];
         CFRelease(buffer);
         atomic_fetch_sub(&ubvPending, 1);
-        if (pcm.length >= sizeof(float)) UBVFeedSamples(pcm.bytes, (int)(pcm.length / sizeof(float)));
     }});
-    if (!ubvSawAudio) {
-        ubvSawAudio = 1;
-        NSLog(@"UniversalBlur voice audio buffers received");
-    }
 }
 
-static void UBVResetAudioState(void) {
-    ubvRingWrite = ubvRingCount = ubvSinceInfer = 0;
-    ubvHaveEstimate = 0;
-    ubvSmoothed = 0.5;
-    ubvLastInferWall = 0;
-    ubvInitSign = ubvInitCount = 0;
-    UBVoiceReset();
-}
-
-void UBVoiceRestart(void) {
-    dispatch_async(ubvQueue, ^{ UBVResetAudioState(); });
-}
-
+// In-flight work only retains the detached decoder. A flush for another
+// renderer (e.g. a preloaded Short) cannot erase the current estimates.
 static void UBVFlush(id renderer, SEL selector) {
-    dispatch_async(ubvQueue, ^{ UBVResetAudioState(); });
+    @synchronized (ubvDecoders) { [ubvDecoders removeObjectForKey:renderer]; }
     if (UBOrigFlush) UBOrigFlush(renderer, selector);
 }
 
 static void UBVFlushFromSourceTime(id renderer, SEL selector, CMTime time, void (^completion)(BOOL)) {
-    dispatch_async(ubvQueue, ^{ UBVResetAudioState(); });
+    @synchronized (ubvDecoders) { [ubvDecoders removeObjectForKey:renderer]; }
     if (UBOrigFlushFrom) UBOrigFlushFrom(renderer, selector, time, completion);
 }
 
 void UBVoiceSetActive(int active) {
-    atomic_store(&ubvEnabled, active ? true : false);
-    if (!active) {
-        dispatch_async(ubvQueue, ^{ UBVResetAudioState(); });
+    if (atomic_exchange(&ubvEnabled, active != 0) && !active) {
+        @synchronized (ubvDecoders) { [ubvDecoders removeAllObjects]; }
     }
 }
 
 void UBVoiceInstall(void) {
     if (ubvInstalled) return;
     ubvInstalled = 1;
+    ubvDecoders = [NSMapTable weakToStrongObjectsMapTable];
     ubvQueue = dispatch_queue_create("UniversalBlur.voice", DISPATCH_QUEUE_SERIAL);
     atomic_init(&ubvEnabled, false);
     atomic_init(&ubvPending, 0);
