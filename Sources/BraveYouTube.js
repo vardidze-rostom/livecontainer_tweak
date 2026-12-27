@@ -18,7 +18,7 @@
     let playing;
     let processing = false;
     let reported;
-    let volumeBeforeMute;
+    let mutedBefore;
     let leaving;
     let background = false;
     let priorSession;
@@ -97,6 +97,92 @@
             unknown &&= bytes[offset + i] === 255;
         }
         return {value, width, unknown};
+    }
+
+    function vintWidth(first) {
+        let width = 1, marker = 128;
+        while (width <= 8 && !(first & marker)) { marker >>= 1; width++; }
+        return width;
+    }
+    // Replace every Opus frame with a valid silence packet of the same length
+    // (F8 FF FE plus zero padding decodes to 20 ms of silence). The WebM
+    // container, timestamps and buffered ranges stay valid, so video.muted
+    // can remain false while our Web Audio graph supplies the real sound.
+    function sanitizeAudio(track, incoming) {
+        let state = track.silenceState;
+        if (!state) state = track.silenceState = {pos: 0, stack: [], pending: new Uint8Array(0), leaf: null};
+        const copy = new Uint8Array(incoming);
+        const pendingLen = state.pending.length;
+        let buf;
+        if (pendingLen) {
+            buf = new Uint8Array(pendingLen + incoming.length);
+            buf.set(state.pending);
+            buf.set(incoming, pendingLen);
+        } else {
+            buf = incoming;
+        }
+        const base = state.pos;
+        let p = 0;
+        while (p < buf.length) {
+            const abs = base + p;
+            while (state.stack.length && abs >= state.stack[state.stack.length - 1]) state.stack.pop();
+            const leaf = state.leaf;
+            if (leaf) {
+                if (abs >= leaf.end) { state.leaf = null; continue; }
+                if (leaf.mutate) {
+                    if (leaf.skip < 0) {
+                        const width = vintWidth(buf[p]);
+                        leaf.skip = width + 2;
+                        p++;
+                        continue;
+                    }
+                    if (leaf.skip > 0) { leaf.skip--; p++; continue; }
+                    const value = leaf.offset === 0 ? 0xf8 : leaf.offset === 1 ? 0xff :
+                        leaf.offset === 2 ? 0xfe : 0;
+                    if (p >= pendingLen) copy[p - pendingLen] = value;
+                    leaf.offset++;
+                    p++;
+                    continue;
+                }
+                const next = leaf.end === Infinity ? buf.length : Math.min(buf.length, leaf.end - base);
+                if (next <= p) { state.leaf = null; continue; }
+                p = next;
+                if (leaf.end !== Infinity && base + p >= leaf.end) state.leaf = null;
+                continue;
+            }
+            const idWidth = vintWidth(buf[p]);
+            if (idWidth > 4) { p++; continue; }
+            if (p + idWidth > buf.length) { state.pending = buf.slice(p); state.pos = base + p; return copy; }
+            let id = 0;
+            for (let i = 0; i < idWidth; i++) id = id * 256 + buf[p + i];
+            if (p + idWidth >= buf.length) { state.pending = buf.slice(p); state.pos = base + p; return copy; }
+            const size = readSize(buf, p + idWidth);
+            if (!size || p + idWidth + size.width > buf.length) {
+                state.pending = buf.slice(p); state.pos = base + p; return copy;
+            }
+            const headerEnd = p + idWidth + size.width;
+            const payloadAbs = base + headerEnd;
+            if (id === 0x1a45dfa3) state.stack = [];
+            if (id === 0x18538067 || id === 0x1f43b675 || id === 0xa0) {
+                state.stack.push(size.unknown ? Infinity : payloadAbs + size.value);
+                p = headerEnd;
+                continue;
+            }
+            if (id === 0xa3 || id === 0xa1) {
+                if (!size.unknown && size.value > 0) {
+                    state.leaf = {end: payloadAbs + size.value, mutate: true, skip: -1, offset: 0};
+                    track.audioSanitized = true;
+                }
+                p = headerEnd;
+                continue;
+            }
+            if (size.unknown) state.leaf = {end: Infinity, mutate: false};
+            else if (size.value > 0) state.leaf = {end: payloadAbs + size.value, mutate: false};
+            p = headerEnd;
+        }
+        state.pending = new Uint8Array(0);
+        state.pos = base + buf.length;
+        return copy;
     }
 
     function readClusterTime(bytes, offset) {
@@ -209,7 +295,16 @@
                     instrumented.add(prototype);
                     const append = prototype.appendBuffer;
                     prototype.appendBuffer = function(data) {
-                        const result = append.call(this, data);
+                        let appendData = data;
+                        const track = buffers.get(this);
+                        if (track) {
+                            try {
+                                const incoming = ArrayBuffer.isView(data) ?
+                                    new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
+                                appendData = sanitizeAudio(track, incoming);
+                            } catch {}
+                        }
+                        const result = append.call(this, appendData);
                         try { record(this, data); } catch {}
                         return result;
                     };
@@ -244,6 +339,13 @@
     }
 
     async function filter(part) {
+        if (!enabled) {
+            const samples = part.pcm;
+            part.audio = new AudioBuffer({numberOfChannels: 1, length: samples.length, sampleRate: 48000});
+            part.audio.copyToChannel(samples, 0);
+            delete part.pcm;
+            return;
+        }
         const bytes = new Uint8Array(part.pcm.buffer);
         const result = await send({data: base64(bytes)});
         if (!result && (part.retries ?? 0) < 3) {
@@ -274,14 +376,14 @@
         }
     }
 
-    function stop(restore = true) {
+    function stop() {
         if (playing) {
             for (const item of playing.nodes) try { item.node.stop(); } catch {}
             playing = undefined;
         }
-        if (restore && active && volumeBeforeMute !== undefined) {
-            active.video.muted = volumeBeforeMute;
-            volumeBeforeMute = undefined;
+        if (mutedBefore !== undefined && active) {
+            active.video.muted = mutedBefore;
+            mutedBefore = undefined;
         }
     }
 
@@ -300,7 +402,6 @@
     }
 
     function tick() {
-        if (!enabled) return;
         // Background pages may lose layout. Only follow the already playing
         // element, never start another video or resume a user pause.
         const video = background || document.hidden ? active?.video : visibleVideo();
@@ -319,6 +420,15 @@
         }
         if (!video || !track?.supported || (document.hidden && !active)) {
             status(video && url?.startsWith('blob:') ? 'waiting for source' : 'idle');
+            return;
+        }
+        if (!enabled && !track.audioSanitized) {
+            if (active) {
+                stop();
+                if (active.track) for (const segment of active.track.segments) delete segment.parts;
+                active = undefined;
+            }
+            status('idle');
             return;
         }
         active ??= {video, url, track};
@@ -341,13 +451,13 @@
             else if (pending) prepare(track, pending, filter);
             else if (upcoming) prepare(track, upcoming, decode);
         }
-        if (context.state !== 'running' || rate <= 0 || (video.muted && volumeBeforeMute === undefined)) {
+        if (context.state !== 'running' || rate <= 0 || (video.muted && mutedBefore === undefined)) {
             stop();
             if (background && context.state === 'interrupted' && performance.now() - lastResume > 3000) {
                 lastResume = performance.now();
                 context.resume().then(tick).catch(() => {});
             }
-            status(video.muted && volumeBeforeMute === undefined ? 'site muted' : 'context ' + context.state);
+            status(video.muted && mutedBefore === undefined ? 'site muted' : 'context ' + context.state);
             return;
         }
         const now = context.currentTime;
@@ -360,6 +470,10 @@
             stop();
             status('buffering filtered audio');
             return;
+        }
+        if (!track.audioSanitized) {
+            if (mutedBefore === undefined) mutedBefore = video.muted;
+            video.muted = true;
         }
         playing ??= {time, clock: now, rate, nodes: []};
         const {nodes} = playing;
@@ -378,17 +492,16 @@
             nodes.push({node, segment: item, end: when + (item.audio.duration - offset) / rate});
         }
         if (nodes.some(item => item.end > now)) {
-            volumeBeforeMute ??= video.muted;
-            video.muted = true;
             const route = location.pathname.startsWith('/shorts/') ? 'shorts' : 'watch';
-            if (!active.lastReport || active.lastReport !== reported) {
+            if (enabled && (!active.lastReport || active.lastReport !== reported)) {
                 send(`sync ${route} video=${time.toFixed(2)} start=${nodes[0].segment.start.toFixed(2)}`).catch(() => {});
             }
-            if (background && (!active.progress || time > active.progress + 10)) {
+            if (enabled && background && (!active.progress || time > active.progress + 10)) {
                 active.progress = time;
                 send('background progress ' + time.toFixed(2)).catch(() => {});
             }
-            status((background || document.hidden ? 'background filtered ' : 'filtered ') + route);
+            status((background || document.hidden ? 'background ' : '') +
+                (enabled ? 'filtered ' : 'original ') + route);
             active.lastReport = reported;
         } else {
             stop();
@@ -416,21 +529,20 @@
     globalThis.lcYouTube = on => {
         if (enabled !== on) {
             enabled = on;
-            if (on) {
-                heartbeat = setInterval(tick, 50);
-                tick();
-            } else {
+            if (active?.track) for (const segment of active.track.segments) delete segment.parts;
+            stop();
+            active = undefined;
+            if (!on) {
                 leaving = undefined;
                 playbackSession(false);
                 background = false;
-                clearInterval(heartbeat);
-                if (active?.track) for (const segment of active.track.segments) delete segment.parts;
-                stop();
-                active = undefined;
                 status('off');
             }
+            tick();
         }
         return reported || 'idle';
     };
+    heartbeat = setInterval(tick, 50);
+    tick();
     return globalThis.lcYouTube(globalThis.lcYouTubeEnabled === true);
 })()

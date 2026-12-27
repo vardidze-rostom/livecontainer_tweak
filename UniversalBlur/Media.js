@@ -11,7 +11,7 @@
   function remember(entry) {
     if (!entry.boxes.length || entry.key.length>2048) return;
     cache.delete(entry.key);
-    cache.set(entry.key, {boxes:entry.boxes, radius:entry.radius, full:entry.full});
+    cache.set(entry.key, {boxes:entry.boxes, radius:entry.radius, style:entry.style, full:entry.full});
     if (cache.size>96) cache.delete(cache.keys().next().value);
   }
   function merge(old, fresh) {
@@ -30,7 +30,7 @@
   function clear(entry) {
     entry?.mask?.remove();
   }
-  function paint(entry, boxes, radius) {
+  function paint(entry, boxes, radius, maskStyle=2) {
     const node = entry.node;
     if (!node.isConnected || !boxes.length) { clear(entry); return; }
     const mask = entry.mask ??= document.createElement('div');
@@ -55,7 +55,27 @@
       tile.style.cssText = 'position:absolute;pointer-events:none;border-radius:8px;left:' +
         ((rect.width-width)/2+x*width) + 'px;top:' + ((rect.height-height)/2+y*height) +
         'px;width:' + a*width + 'px;height:' + b*height +
-        'px;backdrop-filter:' + blur + ';-webkit-backdrop-filter:' + blur;
+        'px;overflow:hidden;' + (maskStyle===2 ? 'backdrop-filter:' + blur + ';-webkit-backdrop-filter:' + blur : 'background:#0d0d0d');
+      if (maskStyle!==1) {
+        tile.firstChild?.remove();
+        return;
+      }
+      const canvas = tile.firstChild || tile.appendChild(document.createElement('canvas'));
+      const block = Math.max(12, Math.min(a*width,b*height)/8);
+      canvas.width = Math.max(1,Math.round(a*width/block));
+      canvas.height = Math.max(1,Math.round(b*height/block));
+      canvas.style.cssText = 'width:100%;height:100%;image-rendering:pixelated;display:block';
+      const nw=node.videoWidth || node.naturalWidth, nh=node.videoHeight || node.naturalHeight;
+      try {
+        if (!nw || !nh) return;
+        const imageScale = (style.objectFit==='cover' ? Math.max : Math.min)(width/nw,height/nh);
+        const sourceWidth = style.objectFit==='fill' ? width : nw*imageScale;
+        const sourceHeight = style.objectFit==='fill' ? height : nh*imageScale;
+        canvas.getContext('2d').drawImage(node,
+          (x*width-(width-sourceWidth)/2)*nw/sourceWidth,
+          (y*height-(height-sourceHeight)/2)*nh/sourceHeight,
+          a*width*nw/sourceWidth,b*height*nh/sourceHeight,0,0,canvas.width,canvas.height);
+      } catch { /* The opaque tile covers unavailable source pixels. */ }
     });
   }
   // Detect cuts before sending the JPEG to Vision. A new ID invalidates
@@ -93,11 +113,11 @@
       previous=pixels;
       previousID=globalThis.ubID;
     },
-    video(id, boxes, radius) {
+    video(id, boxes, radius, x, y, maskStyle=2) {
       const node = globalThis.ubVideo;
       if (id !== globalThis.ubID || !node) return;
       if (movie?.node !== node) { clear(movie); movie = {node}; }
-      paint(movie, boxes, radius);
+      paint(movie, boxes, radius, maskStyle);
     },
     clearVideo() { clear(movie); movie = null; },
     clearPhotos() {
@@ -134,7 +154,7 @@
         }
         if (entry.boxes.length && (entry.mask?.previousSibling!==node ||
             entry.width!==r.width || entry.height!==r.height)) {
-          paint(entry,entry.boxes,entry.radius);
+          paint(entry,entry.boxes,entry.radius,entry.style);
           entry.width=r.width; entry.height=r.height;
         }
         if (entry.full || now<entry.retry) continue;
@@ -184,16 +204,16 @@
       }
       return pick;
     },
-    prefetched(id, boxes, radius) {
+    prefetched(id, boxes, radius, x, y, maskStyle=2) {
       for (const entry of photos.values()) {
         if (entry.id!==id || !boxes.length) continue;
         const r=entry.node.getBoundingClientRect();
         entry.sample=1;
-        this.photo(id,boxes,radius,r.x,r.y);
+        this.photo(id,boxes,radius,r.x,r.y,maskStyle);
         return;
       }
     },
-    photo(id, boxes, radius, x, y) {
+    photo(id, boxes, radius, x, y, maskStyle=2) {
       for (const entry of photos.values()) {
         if (entry.id!==id) continue;
         const r=entry.node.getBoundingClientRect();
@@ -203,10 +223,11 @@
         entry.fraction=entry.sample;
         entry.boxes=merge(entry.boxes,boxes);
         entry.radius=radius;
+        entry.style=maskStyle;
         entry.full=entry.sample>=.97 && (boxes.length>0 || entry.attempts>=3);
         entry.retry=performance.now()+(entry.full ? 0 : entry.sample<.97 ? 120 : 850*entry.attempts);
         if (entry.boxes.length) {
-          paint(entry,entry.boxes,radius);
+          paint(entry,entry.boxes,radius,maskStyle);
           entry.width=r.width; entry.height=r.height;
           remember(entry);
         }

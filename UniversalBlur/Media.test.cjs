@@ -97,3 +97,32 @@ assert.equal(env.ubVideo.nextSibling,null);
 api.video(8,[[.2,.1,.4,.7]],12);
 assert.ok(env.ubVideo.nextSibling);
 console.log('Local motion, scene cut and stale video result passed');
+
+// The three mask styles use the same video geometry. Mosaic must use a
+// low-resolution canvas, and switching back must remove its pixels.
+let drawn;
+page.createElement = tag => {
+  const child=element();
+  Object.defineProperty(child,'firstChild',{get(){return this.children[0]}});
+  if (tag==='canvas') {
+    child.getContext=()=>({drawImage(...args){drawn=args}});
+  }
+  const append=child.appendChild;
+  child.appendChild=function(node) {
+    node.remove=()=>this.children.splice(this.children.indexOf(node),1);
+    return append.call(this,node);
+  };
+  return child;
+};
+env.ubVideo=Object.assign(element(),{y:0,videoWidth:800,videoHeight:440});
+env.ubID=9;
+api.video(9,[[.25,.25,.5,.5]],18,0,0,0);
+const tile=env.ubVideo.nextSibling.children[0];
+assert.match(tile.style.cssText,/background:#0d0d0d/);
+api.video(9,[[.25,.25,.5,.5]],18,0,0,1);
+assert.ok(tile.firstChild.width<=16 && tile.firstChild.height<=8);
+assert.deepEqual(drawn.slice(1,5),[200,110,400,220]);
+api.video(9,[[.25,.25,.5,.5]],18,0,0,2);
+assert.match(tile.style.cssText,/backdrop-filter:blur\(18px\)/);
+assert.equal(tile.children.length,0);
+console.log('Solid, mosaic and strong mask switching passed');

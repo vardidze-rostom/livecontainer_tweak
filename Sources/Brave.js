@@ -35,8 +35,17 @@
             context.resume().catch(() => {});
         }
     }
+    function resetStream(track) {
+        Object.assign(track, {stream: ++serial, samples: [], pending: 0,
+                              hasAudio: false, reported: false, callbacks: 0, outputAt: -Infinity});
+    }
     for (const name of ['click', 'touchend', 'pointerup']) {
         document.addEventListener(name, resume, true);
+    }
+    for (const name of ['seeking', 'emptied']) {
+        document.addEventListener(name, event => {
+            if (active && active.video === event.target) resetStream(active);
+        }, true);
     }
 
     function attach(video) {
@@ -122,8 +131,8 @@
         const track = tracks.get(video) || attach(video);
         if (!track) return context.state;
         context.resume().catch(() => {});
-        Object.assign(track, {stream: ++serial, url: video.currentSrc, samples: [], pending: 0,
-                              hasAudio: false, reported: false, callbacks: 0, outputAt: -Infinity});
+        resetStream(track);
+        track.url = video.currentSrc;
         track.source.disconnect();
         track.source.connect(track.processor);
         track.processor.connect(context.destination);

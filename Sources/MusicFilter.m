@@ -1,5 +1,6 @@
 #import "MusicFilter.h"
 
+#import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <os/log.h>
@@ -139,10 +140,55 @@ id<MKDeepFilterModel> LCLoadModel(void) {
 }
 @end
 
+static AVPlayer *LCFullscreenPlayer(UIViewController *controller) {
+    if ([controller respondsToSelector:NSSelectorFromString(@"player")]) {
+        id player = [controller valueForKey:@"player"];
+        if ([player isKindOfClass:AVPlayer.class]) return (AVPlayer *)player;
+    }
+    for (UIViewController *child in controller.childViewControllers) {
+        AVPlayer *found = LCFullscreenPlayer(child);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static void LCKeepBraveFullscreenAwake(void) {
+    static int brave;
+    if (!brave) brave = [NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.brave.ios.browser"] ? 1 : -1;
+    if (brave < 0) return;
+    static BOOL heldIdle;
+    UIViewController *fullscreen = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window.hidden || window.alpha == 0) continue;
+            UIViewController *controller = window.rootViewController;
+            while (controller.presentedViewController) controller = controller.presentedViewController;
+            if ([NSStringFromClass(controller.class) hasPrefix:@"AVFullScreen"]) {
+                fullscreen = controller;
+                break;
+            }
+        }
+        if (fullscreen) break;
+    }
+    AVPlayer *player = fullscreen ? LCFullscreenPlayer(fullscreen) : nil;
+    BOOL playing = fullscreen != nil && (!player || player.timeControlStatus != AVPlayerTimeControlStatusPaused);
+    if (playing) {
+        if (!UIApplication.sharedApplication.idleTimerDisabled) {
+            UIApplication.sharedApplication.idleTimerDisabled = YES;
+            heldIdle = YES;
+        }
+    } else if (heldIdle) {
+        UIApplication.sharedApplication.idleTimerDisabled = NO;
+        heldIdle = NO;
+    }
+}
+
 static void LCShowToggle(void) {
     // Let the host's controller own rotation and fullscreen presentation.
     static NSMapTable<UIWindowScene *, LCMusicControl *> *controls;
     if (!controls) controls = [NSMapTable weakToWeakObjectsMapTable];
+    LCKeepBraveFullscreenAwake();
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class] ||
             scene.activationState != UISceneActivationStateForegroundActive) continue;

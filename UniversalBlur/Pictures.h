@@ -44,7 +44,7 @@ static void paintWeb(NSString *method, NSInteger key, NSArray *boxes, CGFloat x,
     }
     NSData *data=[NSJSONSerialization dataWithJSONObject:rects options:0 error:nil];
     NSString *json=[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    webScript([NSString stringWithFormat:@"globalThis.ubMedia?.%@(%ld,%@,%d,%f,%f)",method,(long)key,json,6+opt.strength*6,x,y]);
+    webScript([NSString stringWithFormat:@"globalThis.ubMedia?.%@(%ld,%@,%d,%f,%f,%d)",method,(long)key,json,18,x,y,opt.style]);
 }
 
 static void processPicture(CGImageRef source, BOOL native, void (^done)(NSArray *,NSArray *)) {

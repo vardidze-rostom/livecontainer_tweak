@@ -22,7 +22,7 @@
 @property int mode;
 @property unsigned epoch;
 @property unsigned revision;
-@property BOOL discontinuity;
+@property BOOL discontinuity, preferDisplayed;
 @property(nonatomic,strong) UBPrediction *painted;
 @end
 
@@ -142,6 +142,7 @@ static BOOL previewTick(void) {
     if (seek || s.mode!=opt.mode || s.epoch!=generation) {
         [s.results removeAllObjects]; s.painted=nil;
         s.revision++;
+        s.preferDisplayed=NO;
         if (seek) s.discontinuity=YES;
         [cover removeFromSuperlayer]; cover=nil; closeUntil=0;
         s.mode=opt.mode; s.epoch=generation; s.analyzed=-1;
@@ -157,6 +158,13 @@ static BOOL previewTick(void) {
             if (r.boxes.count) show(active,r.size,r.boxes,nil,r.tiles);
             else { [cover removeFromSuperlayer]; cover=nil; closeUntil=0; }
         }
+    }
+    // After a seek, packets may decode without producing a usable image
+    // until the next keyframe. Give live capture one turn instead of
+    // letting the decoder take the worker on every display tick.
+    if (!r && !busy && s.preferDisplayed && CACurrentMediaTime()>=due) {
+        s.preferDisplayed=NO;
+        return NO;
     }
     if (!busy && s.pending.count && s.pending.firstObject.pts<pos+1.05) {
         NSMutableArray *batch=[NSMutableArray array];
@@ -202,6 +210,8 @@ static BOOL previewTick(void) {
                 result.tiles=render(image,result.boxes,o);
             }
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (epoch==generation && revision==s.revision)
+                    s.preferDisplayed=!result || result.pts<s.previousPosition-.20;
                 if (result && epoch==generation && revision==s.revision && activeRenderer==renderer && opt.mode==o.mode &&
                     result.pts>=s.previousPosition-.20 && result.pts<=s.previousPosition+1.2) {
                     if (previous==s.results.lastObject && previous!=s.painted)

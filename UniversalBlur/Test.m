@@ -390,7 +390,171 @@ static void testAgeContinuity(void) {
     t.child=YES;
     assert(!continuingFemale(t,next,.91,.39,.58,1.3));
 }
+static void testLeaningPair(void) {
+    CGRect left=CGRectMake(.02,.2,.48,.62), right=CGRectMake(.32,.23,.54,.56);
+    CGRect f=CGRectMake(.36,.68,.12,.08);
+    assert(sharedFaceGeometry(left,right,f));
+    assert(!sharedFaceGeometry(left,left,f));
+    assert(!sharedFaceGeometry(left,right,CGRectOffset(f,.21,0)));
+    assert(!sharedFaceGeometry(left,right,CGRectOffset(f,0,-.38)));
+    assert(!sharedFaceGeometry(left,right,CGRectMake(.4,.68,.04,.05)));
+    for (int mirror=0;mirror<2;mirror++) {
+        UBTrack *a=[UBTrack new], *b=[UBTrack new];
+        a.box=left; b.box=right;
+        UBTrack *owner=mirror ? b : a, *partner=mirror ? a : b;
+        owner.face=f;
+        owner.vote=(UBVote){.confirmed=1}; partner.vote=(UBVote){.confirmed=-1};
+        CGFloat edge=mirror ? f.origin.x : CGRectGetMaxX(f);
+        a.splitEdge=-edge; b.splitEdge=edge;
+        CGRect m=[regions(@[a,b],(Options){Men},1).firstObject rectValue];
+        CGRect w=[regions(@[a,b],(Options){Women},1).firstObject rectValue];
+        assert(!CGRectIntersectsRect(m,w) && !CGRectIsEmpty(w));
+        assert(CGRectContainsPoint(m,CGPointMake(CGRectGetMidX(f),1-CGRectGetMidY(f))));
+        assert(CGRectContainsPoint(w,CGPointMake(CGRectGetMidX(partner.box),1-CGRectGetMidY(partner.box))));
+    }
+}
+
+static void testPortraitLayout(void) {
+    CGRect unit=CGRectMake(0,0,1,1), screen=CGRectMake(0,0,402,791);
+    CGRect fill=CGRectMake(-21,0,444,791), contents;
+    for (int i=0;i<3;i++) {
+        CGRect box=CGRectMake(.055*i,0,.89,1);
+        CGRect frame=fittedTile(box,fill,screen,&contents);
+        assert(CGRectContainsRect(screen,frame) && CGRectContainsRect(unit,contents));
+        assert(fabs(frame.size.width-402*.89)<.01 && frame.size.height==791);
+        // The clipped tile must sample the same pixels as the original.
+        assert(fabs(frame.origin.x-(fill.origin.x+444*(box.origin.x+.89*contents.origin.x)))<.01);
+        assert(fabs(frame.size.width-444*.89*contents.size.width)<.01);
+        assert(CGRectContainsPoint(frame,CGPointMake(201,320)));
+    }
+    CGRect small=CGRectMake(.25,.125,.25,.5);
+    CGRect frame=fittedTile(small,fill,screen,&contents);
+    assert(CGRectEqualToRect(frame,CGRectMake(90,98.875,111,395.5)));
+    assert(CGRectEqualToRect(contents,unit));
+    assert(CGRectIsEmpty(fittedTile(unit,fill,screen,&contents)));
+    assert(CGRectIsEmpty(fittedTile(unit,screen,screen,&contents)));
+    assert(CGRectIsEmpty(fittedTile(CGRectMake(0,0,.04,1),fill,screen,&contents)));
+    assert(CGRectIsEmpty(fittedTile(small,fill,CGRectZero,&contents)));
+}
+
+static void testTurnSearch(void) {
+    UBTrack *back=[UBTrack new];
+    back.box=CGRectMake(.31,.03,.25,.44);
+    back.vote=(UBVote){.confirmed=1};
+    back.fromFace=back.fairHasGender=YES;
+    back.fairFemale=.99;
+    back.checked=back.childChecked=10;
+    CGSize size=CGSizeMake(402,714);
+    assert(disputedBack(back,size,10.5));
+    assert(!disputedBack(back,size,11.7));
+    back.fairFemale=.3;
+    assert(!disputedBack(back,size,10.5));
+    back.fairFemale=.99;
+    back.box=CGRectMake(.20,.03,.60,.44);
+    assert(!disputedBack(back,size,10.5));
+    UBTrack *old=[UBTrack new], *near=[UBTrack new];
+    old.face=CGRectMake(.46,.64,.12,.08);
+    old.box=CGRectMake(.32,.44,.44,.31);
+    old.vote=(UBVote){.confirmed=-1,.candidate=-1};
+    old.fairHasGender=YES;
+    old.fairFemale=.98;
+    old.seen=10;
+    old.supported=9.0;
+    assert(canRemeasureTurn(old,10.16));
+    assert(!canRemeasureTurn(old,10.5));
+    assert(!canRemeasureTurn(old,9.95));
+    old.face=CGRectZero;
+    assert(!canRemeasureTurn(old,10.16));
+    old.fromFace=YES;
+    assert(canRemeasureTurn(old,10.16));
+    old.seen=10.6;
+    assert(!canRemeasureTurn(old,10.7)); // local measurements do not renew support
+    old.supported=10.6;
+    old.childFirm=YES;
+    assert(!canRemeasureTurn(old,10.7));
+    old.childFirm=NO;
+    old.vote=(UBVote){.confirmed=-1,.candidate=1};
+    assert(!canRemeasureTurn(old,10.7));
+    near.box=CGRectMake(.10,.1,.4,.32);
+    assert(isolatedTurn(old.box,@[near]));
+    near.box=CGRectMake(.65,.55,.09,.08);
+    assert(!isolatedTurn(old.box,@[near]));
+    near.box=CGRectMake(.10,.25,.5,.5);
+    assert(!isolatedTurn(old.box,@[near]));
+}
+
+static void testProfileContinuity(void) {
+    UBTrack *side=[UBTrack new];
+    side.face=CGRectMake(.54,.48,.08,.045);
+    side.box=CGRectMake(.45,.27,.25,.27);
+    side.yaw=1.2;
+    assert(profileWithTorso(side,CGSizeMake(402,714)));
+    assert(!profileWithTorso(side,CGSizeMake(200,355)));
+    side.box=side.face;
+    assert(!profileWithTorso(side,CGSizeMake(402,714)));
+    side.box=CGRectMake(.15,.27,.25,.27);
+    assert(!profileWithTorso(side,CGSizeMake(402,714)));
+    assert(profileAgreement(.99,.04,.96,.06,.02));
+    assert(!profileAgreement(.99,.04,.68,.06,.02));
+    assert(!profileAgreement(.99,.04,.96,.06,.82));
+    assert(!profileAgreement(.99,.04,.96,.72,.02));
+    assert(!profileAgreement(.99,.04,NAN,.06,.02));
+    UBTrack *a=[UBTrack new], *b=[UBTrack new];
+    a.face=CGRectMake(.440,.359,.189,.335);
+    b.face=CGRectMake(.457,.392,.172,.305);
+    a.vote=(UBVote){.confirmed=-1};
+    a.closeFemale=YES;
+    a.closeFemaleAt=a.seen=b.childChecked=10;
+    a.fairHasGender=b.fairHasGender=YES;
+    a.fairFemale=b.fairFemale=.997;
+    a.yaw=-1.15; b.yaw=-1.10;
+    a.roll=.56; b.roll=.68;
+    assert(sameFemaleProfile(a,b,10.08));
+    b.yaw=1.10; assert(!sameFemaleProfile(a,b,10.08)); b.yaw=-1.10;
+    b.child=YES; assert(!sameFemaleProfile(a,b,10.08)); b.child=NO;
+    b.fairFemale=.3; assert(!sameFemaleProfile(a,b,10.08)); b.fairFemale=.99;
+    assert(!sameFemaleProfile(a,b,10.4));
+    a.seen=b.childChecked=10.88;
+    assert(!sameFemaleProfile(a,b,10.9));
+    a.closeFemaleAt=10.88;
+    b.face=CGRectOffset(b.face,.30,0);
+    assert(!sameFemaleProfile(a,b,10.9));
+}
+
+static void testCloseUps(void) {
+    CGRect screen=CGRectMake(0,0,448,448);
+    // Start directly on a cropped face with no previous track. Test the
+    // displayed tile, not just the presence of a detector result.
+    unsigned epoch=900;
+    for (int subject=Women;subject<=Men;subject++) {
+        NSString *file=subject==Women ? @"face.jpg" : @"face2.png";
+        CIImage *im=[CIImage imageWithContentsOfURL:[NSURL fileURLWithPath:file]];
+        CGFloat side=448*(subject==Women ? 1.70 : 1.50);
+        CGFloat offset=(448-side)/2;
+        CGAffineTransform zoom=CGAffineTransformMake(side/im.extent.size.width,0,0,
+            side/im.extent.size.height,offset,offset);
+        CIImage *frame=[[im imageByApplyingTransform:zoom] imageByCroppingToRect:screen];
+        for (int mode=Women;mode<=Men;mode++) for (int faces=0;faces<=1;faces++) {
+            Options o={.mode=mode,.style=Strong,.faces=faces};
+            testTime=++epoch;
+            NSArray *boxes=detect(frame,o,epoch,NO);
+            BOOL covered=NO;
+            for (NSValue *box in boxes) {
+                CGRect contents;
+                CGRect tile=fittedTile(box.rectValue,screen,screen,&contents);
+                covered |= CGRectContainsPoint(tile,CGPointMake(224,224));
+            }
+            assert(covered==(mode==subject));
+            if (mode!=subject) assert(!boxes.count);
+        }
+    }
+    assert(!largeCroppedFace(fixture(nil,0)));
+    testTime=0;
+}
+
 int main(void) {
+    @autoreleasepool { testLeaningPair(); }
+    testPortraitLayout();
     @autoreleasepool { testTimeline(); testAgeContinuity(); testPortrait(); testBodyGaps(); testPairTurn(); testEntry(); }
     @autoreleasepool {
         // Mirrored edge entries, merged detections, and a departing hand.
@@ -685,6 +849,36 @@ int main(void) {
         assert(!sameEdgeBody(priorBody,cropped,&before,&zoom,1.60,36));
         printf(" edge_drops=%d",edgeDrops);
         errors+=edgeDrops;
+        // The feet are below the screen. A skipped detector tick after a
+        // turn must preserve the vote, not just the cached drawing.
+        for (int pass=0;pass<2;pass++) {
+            o.mode=pass ? Men : Women;
+            CIImage *im=pass ? other : sample;
+            for (int i=0;i<9;i++) {
+                testTime=198+pass*1.5+i*.15;
+                simulateMiss=i==4;
+                testBody=i<2 || simulateMiss ? CGRectZero : CGRectMake(.16,.02,.66,.82);
+                testBodyScore=.5;
+                NSArray *boxes=detect(im,o,170+pass,NO);
+                UBTrack *t=videoTracks.firstObject;
+                assert(boxes.count==1 && t.vote.confirmed==(pass ? 1 : -1));
+                if (simulateMiss) assert(t.fromFace && t.misses==1);
+                if (i==3) {
+                    UBGrid changed=*(const UBGrid *)t.reference.bytes;
+                    for (int y=0;y<24;y++) for (int x=0;x<24;x++)
+                        for (int c=0;c<3;c++) changed.pixel[y][x][c]^=128;
+                    assert(!croppedTorsoPresent(t,&changed,testTime+.15));
+                    assert(!croppedTorsoPresent(t,t.reference.bytes,testTime+.4));
+                    CGRect b=t.measuredBody;
+                    t.measuredBody=CGRectOffset(b,-.16,0);
+                    assert(!croppedTorsoPresent(t,t.reference.bytes,testTime+.15));
+                    t.measuredBody=b;
+                }
+            }
+            testBody=CGRectZero;
+            testBodyScore=NAN;
+            assert(!detect(fixture(nil,0),o,170+pass,NO).count);
+        }
         // A confirmed portrait turns away. The detector now supplies only
         // a body, with no useful attribute score for several seconds.
         for (int pass=0;pass<2;pass++) {
@@ -787,6 +981,9 @@ int main(void) {
             printf(" row%d=%d/%d",pass,missing,extra);
             errors+=missing+extra;
         }
+        testTurnSearch();
+        testProfileContinuity();
+        testCloseUps();
         printf(" opposite_drops=%d moving_drops=%d",flicker,lostMotion);
         errors+=flicker+lostMotion;
         // Optional user-provided square frames, in playback order.
